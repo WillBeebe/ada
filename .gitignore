@@ -1,0 +1,20 @@
+# Build and test outputs
+*.test
+*.out
+coverage.txt
+dist/
+build/
+/ada
+
+# Local runtime state directories
+*.db
+*.db-wal
+*.db-shm
+
+# Editor and OS files
+.DS_Store
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
