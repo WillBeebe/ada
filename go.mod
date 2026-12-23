@@ -3,11 +3,11 @@ module github.com/WillBeebe/ada
 go 1.26.0
 
 require (
-	github.com/WillBeebe/eventum v0.1.1
-	github.com/WillBeebe/mater v0.1.0
+	github.com/WillBeebe/eventum v0.2.0
+	github.com/WillBeebe/mater v0.2.0
 	github.com/WillBeebe/memoria v0.1.0
-	github.com/WillBeebe/memoria/mater v0.0.0
-	github.com/WillBeebe/nectere/v2 v2.0.0
+	github.com/WillBeebe/memoria/mater v0.2.0
+	github.com/WillBeebe/nectere/v2 v2.3.0
 	modernc.org/sqlite v1.64.0
 )
 
@@ -18,7 +18,7 @@ require (
 	github.com/WillBeebe/fari/wire v0.0.0-20261223010157-3c7ceace12a8 // indirect
 	github.com/WillBeebe/forum v0.0.0-20261213220523-8840e4b6371b // indirect
 	github.com/WillBeebe/instantia v0.1.0 // indirect
-	github.com/WillBeebe/nexum/v3 v3.8.0 // indirect
+	github.com/WillBeebe/nexum/v3 v3.9.0 // indirect
 	github.com/WillBeebe/pactum v0.0.0-20261213220523-05fb0e462670 // indirect
 	github.com/WillBeebe/speculum v0.0.0-20261220232531-2d3527fc122b // indirect
 	github.com/WillBeebe/vestigium v0.0.0-20261221015258-db1cba164a6c // indirect
@@ -41,14 +41,3 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
-
-// Local checkouts for unpublished sibling Catena modules. None of these sibling libraries import Ada.
-replace github.com/WillBeebe/eventum => ../eventum
-
-replace github.com/WillBeebe/mater => ../mater
-
-replace github.com/WillBeebe/memoria => ../memoria
-
-replace github.com/WillBeebe/memoria/mater => ../memoria/mater
-
-replace github.com/WillBeebe/nectere/v2 => ../nectere
