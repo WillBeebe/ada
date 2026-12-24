@@ -1,6 +1,6 @@
-# Ada · Catena's runnable Mater host (`v0.1.0`)
+# Ada · Catena's runnable Mater host (`v0.2.0`)
 
-Catena Ada (`github.com/WillBeebe/ada`, versioned on `main` and tagged `v0.1.0`) runs directly on [Mater](../mater/README.md), [Memoria/mater](../memoria/mater/README.md), [Eventum](../eventum/README.md), and [Nectere](../nectere/README.md). It combines reusable **Projection** scopes (`mater/projection.View[I,O]`, pinned Memoria room watcher, and rebuildable `mater/memory` release readings), a pure-Go durable **Obligation** host (`BudgetLedger.Snapshot/Restore` + direct `mater/effect.Recover` and optional `effect.ShadowRecorder`), and **live local Catena adapters** for Eventum and Nectere backed by real SQLite WAL stores and authenticated loopback HTTP Watch & Repair Ports.
+Catena Ada (`github.com/WillBeebe/ada`, versioned on `main` and tagged `v0.2.0`) runs directly on [Mater](../mater/README.md), [Memoria/mater](../memoria/mater/README.md), [Eventum](../eventum/README.md), and [Nectere](../nectere/README.md). It combines reusable **Projection** scopes (`mater/projection.View[I,O]`, pinned Memoria room watcher, and rebuildable `mater/memory` release readings), a pure-Go durable **Obligation** host (`BudgetLedger.Snapshot/Restore` + direct `mater/effect.Recover` and optional `effect.ShadowRecorder`), and **live local Catena adapters** for Eventum and Nectere backed by real SQLite WAL stores and authenticated loopback HTTP Watch & Repair Ports.
 
 All modes run locally with optional on-disk state directories (`-state-dir`) and loopback `127.0.0.1` servers — no remote credentials or external network endpoints are required.
 
@@ -23,7 +23,7 @@ make -C ada verify
 
 Pass `-state-dir /tmp/ada-state` to persist `mater/memory.FileStore` generations, `DurableStore` obligation state, and live adapter SQLite WAL databases atomically on disk across restarts.
 
-[go.mod](go.mod) uses local sibling replacements for unpublished Catena modules (`../mater`, `../memoria`, `../memoria/mater`, `../eventum`, `../nectere`). Neither `mater` nor `memoria` imports Ada, and `mater` stays zero-dependency stdlib Go.
+[go.mod](go.mod) pins published Catena release tags (`mater v0.3.0`, `memoria v0.2.0`, `memoria/mater v0.3.0`, `eventum v0.3.0`, `nectere/v2 v2.4.0`) with zero local replacements. Neither `mater` nor `memoria` imports Ada, and `mater` stays zero-dependency stdlib Go.
 
 ## Architecture
 

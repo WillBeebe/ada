@@ -1,6 +1,6 @@
 # AGENTS.md — `ada`
 
-Ada (`github.com/WillBeebe/ada`, versioned on `main`, tagged `v0.1.0`) is Catena's runnable Go Mater host combining **Projection** scopes (`mater/projection.View[I,O]`, pinned Memoria room watcher, and rebuildable `mater/memory` release readings), a durable **Obligation** host (`BudgetLedger.Snapshot/Restore`, direct `mater/effect.Recover` + optional `effect.ShadowRecorder`), full 53-check `mater/contracttest` conformance, and live local adapters for **Eventum** (`eventum/reviewwatch`) and **Nectere** (`nectere/v2/turnloopapi`). See `README.md` and `MEMORY.md`.
+Ada (`github.com/WillBeebe/ada`, versioned on `main`, tagged `v0.2.0`) is Catena's runnable Go Mater host combining **Projection** scopes (`mater/projection.View[I,O]`, pinned Memoria room watcher, and rebuildable `mater/memory` release readings), a durable **Obligation** host (`BudgetLedger.Snapshot/Restore`, direct `mater/effect.Recover` + optional `effect.ShadowRecorder`), full 53-check `mater/contracttest` conformance, and live local adapters for **Eventum** (`eventum/reviewwatch`) and **Nectere** (`nectere/v2/turnloopapi`). See `README.md` and `MEMORY.md`.
 
 ## Language & Tooling Policy (Go + Fari Only — No New Python)
 
