@@ -3,22 +3,23 @@ package ada
 import (
 	"context"
 	"errors"
-	"sync"
 	"time"
 
 	"github.com/WillBeebe/mater"
+	"github.com/WillBeebe/mater/durable"
 	"github.com/WillBeebe/mater/memory"
+	"github.com/WillBeebe/mater/projection"
 )
 
 // MemoryHost binds Catena Ada to github.com/WillBeebe/mater/memory (either
 // in-memory Store or crash-safe atomic on-disk FileStore) and synchronizes
-// instant revocations with any attached Mater Reading projections.
+// instant revocations with any attached Mater Reading projections via a
+// bounded detachable invalidation subscription.
 type MemoryHost struct {
 	engine memory.Engine
 	root   string
 
-	mu    sync.Mutex
-	views []*View[Reading]
+	hub projection.InvalidationHub[memory.Audience]
 }
 
 // NewMemoryHost creates an in-memory rebuildable MemoryHost bound to (tenant, subject).
@@ -38,6 +39,13 @@ func OpenMemoryHost(root, tenant, subject string) (*MemoryHost, error) {
 		return nil, err
 	}
 	return &MemoryHost{engine: fs, root: root}, nil
+}
+
+func newMemoryHostWithEngine(engine memory.Engine, root string) (*MemoryHost, error) {
+	if engine == nil {
+		return nil, errors.New("ada: nil memory engine")
+	}
+	return &MemoryHost{engine: engine, root: root}, nil
 }
 
 // Engine returns the underlying mater/memory.Engine.
@@ -80,18 +88,26 @@ func (h *MemoryHost) FirstWake(a Audience, pin string, opts memory.FirstWakeOpti
 
 // Revoke applies an instant revocation to the underlying memory.Engine (purging
 // dependent excerpts and cached DerivedSummaries before any rebuild) and
-// synchronously invalidates all attached Mater Reading projections.
+// synchronously invalidates matching attached Mater Reading projections.
+//
+// When engine implements memory.RevocationObservable (all built-in Store and
+// FileStore hosts), both host.Revoke and direct Engine().Revoke advance the
+// lock-free subscription epoch and dispatch invalidation fail-closed even if
+// post-mutation persistence fails. For custom non-observable engines, fallback
+// invalidation also fails closed on persisted or ambiguous persistence errors.
 func (h *MemoryHost) Revoke(rev memory.Revocation) error {
-	if err := h.engine.Revoke(rev); err != nil {
-		return err
+	if h == nil || h.engine == nil {
+		return errors.New("ada: nil memory host")
 	}
-	h.mu.Lock()
-	views := append([]*View[Reading](nil), h.views...)
-	h.mu.Unlock()
-	for _, v := range views {
-		v.Approve("")
+	if _, ok := h.engine.(memory.RevocationObservable); ok {
+		return h.engine.Revoke(rev)
 	}
-	return nil
+	before := len(h.engine.Revocations())
+	err := h.engine.Revoke(rev)
+	if err == nil || len(h.engine.Revocations()) > before || shouldFailClosedOnRevokeErr(err) {
+		h.hub.Invalidate(matchHostRevocationScope(rev))
+	}
+	return err
 }
 
 // RecordForecast stores an isolated advisory forecast (never mixed into history).
@@ -100,16 +116,81 @@ func (h *MemoryHost) RecordForecast(f memory.AdvisoryForecast) error {
 }
 
 // NewReadingView creates a Mater Projection View[Reading] backed by this
-// MemoryHost and registers it for synchronous revocation invalidation.
+// MemoryHost and attaches a scoped, detachable invalidation subscription that
+// releases host references on View.Close() or lifecycle stop/drain. When
+// engine implements memory.RevocationObservable, NewReadingFromMemory already
+// attaches the engine subscription, so only non-observable engines attach the
+// host fallback hub (no double subscription).
 func (h *MemoryHost) NewReadingView(a Audience, limits mater.Limits, opts ...mater.Options) (*View[Reading], error) {
+	if h == nil || h.engine == nil {
+		return nil, errors.New("ada: nil memory host")
+	}
 	v, err := NewReadingFromMemory(h.engine, a, limits, opts...)
 	if err != nil {
 		return nil, err
 	}
-	h.mu.Lock()
-	h.views = append(h.views, v)
-	h.mu.Unlock()
+	if _, ok := h.engine.(memory.RevocationObservable); !ok {
+		sub := h.hub.Subscribe(a.ToMemoryAudience(), v.Revoke)
+		ep, detach := sub.Hooks()
+		v.attachInvalidation(ep, detach)
+	}
 	return v, nil
+}
+
+func (h *MemoryHost) subscribeInvalidation(scope memory.Audience, onInvalidate func()) (epoch func() uint64, detach func()) {
+	if h == nil || h.engine == nil {
+		return func() uint64 { return 0 }, func() {}
+	}
+	if obs, ok := h.engine.(memory.RevocationObservable); ok {
+		return obs.SubscribeRevocation(scope, onInvalidate)
+	}
+	return h.hub.Subscribe(scope, onInvalidate).Hooks()
+}
+
+func (h *MemoryHost) invalidationSubscriberCount() int {
+	if h == nil {
+		return 0
+	}
+	if cnt, ok := h.engine.(interface{ RevocationSubscriberCount() int }); ok {
+		return cnt.RevocationSubscriberCount()
+	}
+	return h.hub.Count()
+}
+
+func attachHostInvalidation[T any](h *MemoryHost, a Audience, v *View[T]) {
+	if h == nil || h.engine == nil || v == nil {
+		return
+	}
+	ep, detach := h.subscribeInvalidation(a.ToMemoryAudience(), v.Revoke)
+	v.attachInvalidation(ep, detach)
+}
+
+func shouldFailClosedOnRevokeErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if durable.IsNotReplaced(err) || errors.Is(err, memory.ErrAudienceMismatch) || errors.Is(err, memory.ErrIdentityMismatch) {
+		return false
+	}
+	return true
+}
+
+func matchHostRevocationScope(rev memory.Revocation) func(memory.Audience) bool {
+	return func(scope memory.Audience) bool {
+		if scope.Tenant != "" && rev.Tenant != "" && rev.Tenant != scope.Tenant {
+			return false
+		}
+		if scope.Subject != "" && rev.Subject != "" && rev.Subject != scope.Subject {
+			return false
+		}
+		if scope.Principal != "" && rev.Principal != "" && rev.Principal != scope.Principal {
+			return false
+		}
+		if scope.Conversation != "" && rev.Conversation != "" && rev.Conversation != scope.Conversation {
+			return false
+		}
+		return true
+	}
 }
 
 // SeedDemoReleaseMemory populates a MemoryHost with a synthetic build 17 -> 18

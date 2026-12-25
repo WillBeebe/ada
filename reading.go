@@ -63,14 +63,72 @@ type Reading struct {
 	ReviewRef     string `json:"reviewRef,omitempty"`
 }
 
+func (a Audience) valid() bool {
+	return a.Tenant != "" && a.Subject != "" && a.Principal != "" && a.Conversation != "" && a.Purpose != "" && a.Task != ""
+}
+
+func releaseReadingScope(a Audience, application string) mater.Scope {
+	return mater.Scope{
+		Tenant:      a.Tenant,
+		Application: application,
+		Kind:        mater.Projection,
+		Subject:     decision.Version("audience/v1", a.Subject, a.Principal, a.Conversation, a.Purpose, a.Task),
+	}
+}
+
+func checkDeliveryNotReview(acceptanceRef, reviewRef string) error {
+	if acceptanceRef != "" && acceptanceRef == reviewRef {
+		return errors.New("ada: delivery is not a review")
+	}
+	return nil
+}
+
+func validateReceiptStatus(status, ref, confirmedStatus string) error {
+	switch status {
+	case confirmedStatus:
+		if ref == "" {
+			return errors.New("ada: confirmed receipt missing reference")
+		}
+		return nil
+	case "unknown":
+		if ref != "" {
+			return errors.New("ada: unknown receipt carries reference")
+		}
+		return nil
+	default:
+		return errors.New("ada: invalid receipt status")
+	}
+}
+
+func newValidatedReading(r Reading) (Reading, error) {
+	if r.Pin == "" || r.Checkpoint == "" {
+		return Reading{}, errors.New("ada: missing or mismatched reading boundary")
+	}
+	if r.Build < 1 || r.Claim == "" || r.Author == "" {
+		return Reading{}, errors.New("ada: incomplete release reading")
+	}
+	if r.Supersedes != "" && r.Supersedes == r.Claim {
+		return Reading{}, errors.New("ada: incomplete, ambiguous or cyclic history")
+	}
+	if err := checkDeliveryNotReview(r.AcceptanceRef, r.ReviewRef); err != nil {
+		return Reading{}, err
+	}
+	if err := validateReceiptStatus(r.Acceptance, r.AcceptanceRef, "confirmed"); err != nil {
+		return Reading{}, err
+	}
+	if err := validateReceiptStatus(r.Review, r.ReviewRef, "verified"); err != nil {
+		return Reading{}, err
+	}
+	return r, nil
+}
+
 // NewReading builds the local release-review profile. It observes a duty;
 // it cannot create, dispatch or close one.
 func NewReading(a Audience, source Source, limits mater.Limits) (*View[Reading], error) {
-	if source == nil || a.Subject == "" || a.Principal == "" || a.Conversation == "" || a.Purpose == "" || a.Task == "" {
+	if source == nil || !a.valid() {
 		return nil, errors.New("ada: incomplete reading binding")
 	}
-	scope := mater.Scope{Tenant: a.Tenant, Application: "release-reading", Kind: mater.Projection,
-		Subject: decision.Version("audience/v1", a.Subject, a.Principal, a.Conversation, a.Purpose, a.Task)}
+	scope := releaseReadingScope(a, "release-reading")
 	load := func(ctx context.Context, pin string, l mater.Limits) (Evidence, int, error) {
 		e, err := source(ctx, a, pin, l.MaxBytes)
 		if err != nil {
@@ -99,18 +157,27 @@ func read(e Evidence) (Reading, error) {
 		head = c
 	}
 	l := e.Live
-	if l.Acceptance.Ref != "" && l.Acceptance.Ref == l.Review.Ref {
-		return Reading{}, errors.New("ada: delivery is not a review")
+	if err := checkDeliveryNotReview(l.Acceptance.Ref, l.Review.Ref); err != nil {
+		return Reading{}, err
 	}
-	r := Reading{Pin: e.Pin, Checkpoint: l.Checkpoint, OpenDuty: l.OpenDuty, Build: head.Build,
-		Claim: head.Ref, Author: head.Author, Supersedes: head.Supersedes, Acceptance: "unknown", Review: "unknown"}
+	r := Reading{
+		Pin:        e.Pin,
+		Checkpoint: l.Checkpoint,
+		OpenDuty:   l.OpenDuty,
+		Build:      head.Build,
+		Claim:      head.Ref,
+		Author:     head.Author,
+		Supersedes: head.Supersedes,
+		Acceptance: "unknown",
+		Review:     "unknown",
+	}
 	if l.Acceptance.Ref != "" && l.Acceptance.For == head.Ref {
 		r.Acceptance, r.AcceptanceRef = "confirmed", l.Acceptance.Ref
 	}
 	if l.Review.Ref != "" && l.Review.For == head.Ref {
 		r.Review, r.ReviewRef = "verified", l.Review.Ref
 	}
-	return r, nil
+	return newValidatedReading(r)
 }
 
 // ToMemoryAudience converts a release-reading Audience to a mater/memory.Audience.
@@ -130,19 +197,14 @@ func (a Audience) ToMemoryAudience() memory.Audience {
 // FileStore). It synthesizes bounded first-wake readings against the approved
 // generation pin without moving authority into the reducer.
 func NewReadingFromMemory(engine memory.Engine, a Audience, limits mater.Limits, opts ...mater.Options) (*View[Reading], error) {
-	if engine == nil || a.Tenant == "" || a.Subject == "" || a.Principal == "" || a.Conversation == "" || a.Purpose == "" || a.Task == "" {
+	if engine == nil || !a.valid() {
 		return nil, errors.New("ada: incomplete memory reading binding")
 	}
 	var mopts mater.Options
 	if len(opts) > 0 {
 		mopts = opts[0]
 	}
-	scope := mater.Scope{
-		Tenant:      a.Tenant,
-		Application: "release-reading-memory",
-		Kind:        mater.Projection,
-		Subject:     decision.Version("audience/v1", a.Subject, a.Principal, a.Conversation, a.Purpose, a.Task),
-	}
+	scope := releaseReadingScope(a, "release-reading-memory")
 	memAud := a.ToMemoryAudience()
 	load := func(_ context.Context, pin string, l mater.Limits) (memory.FirstWakeReading, int, error) {
 		fw, err := engine.FirstWake(memAud, pin, memory.FirstWakeOptions{
@@ -159,13 +221,7 @@ func NewReadingFromMemory(engine memory.Engine, a Audience, limits mater.Limits,
 		return fw, len(b), err
 	}
 	decide := func(fw memory.FirstWakeReading) (Reading, error) {
-		if fw.Build < 1 || fw.Claim == "" || fw.Author == "" {
-			return Reading{}, errors.New("ada: incomplete memory first-wake reading")
-		}
-		if fw.AcceptanceRef != "" && fw.AcceptanceRef == fw.ReviewRef {
-			return Reading{}, errors.New("ada: delivery is not a review")
-		}
-		return Reading{
+		return newValidatedReading(Reading{
 			Pin:           fw.Pin,
 			Checkpoint:    fw.Checkpoint,
 			OpenDuty:      fw.OpenDuty,
@@ -177,7 +233,15 @@ func NewReadingFromMemory(engine memory.Engine, a Audience, limits mater.Limits,
 			AcceptanceRef: fw.AcceptanceRef,
 			Review:        fw.Review,
 			ReviewRef:     fw.ReviewRef,
-		}, nil
+		})
 	}
-	return newViewWithOptions(scope, limits, mopts, load, decide)
+	v, err := newViewWithOptions(scope, limits, mopts, load, decide)
+	if err != nil {
+		return nil, err
+	}
+	if obs, ok := engine.(memory.RevocationObservable); ok {
+		ep, detach := obs.SubscribeRevocation(memAud, v.Revoke)
+		v.attachInvalidation(ep, detach)
+	}
+	return v, nil
 }

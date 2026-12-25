@@ -1,20 +1,26 @@
 // Package nectere implements Catena Ada's live Nectere adapter: an ada.Receiver
-// and a read-only mater/memory.PagedSource backed directly by Nectere's real
-// TurnLoop SQLite WAL outbox store (github.com/WillBeebe/nectere/v2/turnloopapi)
-// and Nectere's real authenticated Watch & Repair Port (ReviewPort).
+// and a read-only mater/memory.SnapshotSource + PagedSource backed directly by
+// Nectere's real TurnLoop SQLite WAL outbox store (turnloopapi) and Nectere's
+// real authenticated Watch & Repair Port (evnectere.ReviewPort).
 package nectere
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/WillBeebe/ada"
+	"github.com/WillBeebe/ada/adapters/internal/delivery"
 	evnectere "github.com/WillBeebe/eventum/adapter/nectere"
 	"github.com/WillBeebe/eventum/contract"
 	"github.com/WillBeebe/eventum/reviewwatch"
@@ -29,6 +35,7 @@ const (
 	defaultPrincipal = "ada-nectere-adapter"
 	defaultPageSize  = 64
 	memorySchema     = "nectere.turnloop.memory/v1"
+	receiptTokenLen  = 12
 )
 
 // DecisionIDForOperation returns the deterministic TurnLoop decision_id paired
@@ -39,7 +46,7 @@ func DecisionIDForOperation(opID string) string {
 }
 
 // ActionPayload optionally encodes explicit Nectere TurnLoop/ReviewPort fields
-// inside ada.OutboxSlot.Payload as JSON.
+// inside ada.OutboxSlot.Payload as JSON (bounded to delivery.DefaultMaxPayloadBytes, 1 MiB).
 type ActionPayload struct {
 	SwarmID            string                   `json:"swarmId,omitempty"`
 	TaskName           string                   `json:"taskName,omitempty"`
@@ -101,14 +108,8 @@ func NewReceiver(cfg ReceiverConfig) (*Receiver, error) {
 	if clk == nil {
 		clk = contract.SystemClock{}
 	}
-	swarmID := strings.TrimSpace(cfg.DefaultSwarmID)
-	if swarmID == "" {
-		swarmID = defaultSwarmID
-	}
-	principal := strings.TrimSpace(cfg.CallerPrincipal)
-	if principal == "" {
-		principal = defaultPrincipal
-	}
+	swarmID := firstNonEmpty(cfg.DefaultSwarmID, defaultSwarmID)
+	principal := firstNonEmpty(cfg.CallerPrincipal, defaultPrincipal)
 	return &Receiver{
 		outbox:              cfg.Outbox,
 		port:                cfg.ReviewPort,
@@ -139,12 +140,9 @@ func (r *Receiver) Executions(opID string) int {
 // outbox action, transitions it to OutboxDispatched before invoking the live
 // ReviewPort (if attached), and records the settled ActionResult.
 func (r *Receiver) Send(ctx context.Context, slot ada.OutboxSlot) (ada.DeliveryReceipt, error) {
-	if err := ctx.Err(); err != nil {
-		return ada.DeliveryReceipt{}, err
-	}
-	opID := strings.TrimSpace(slot.OperationID)
-	if opID == "" {
-		return ada.DeliveryReceipt{}, errors.New("adapters/nectere: slot operation ID is required")
+	opID, err := delivery.CheckOperation(ctx, slot.OperationID)
+	if err != nil {
+		return ada.DeliveryReceipt{}, fmt.Errorf("adapters/nectere: %w", err)
 	}
 
 	decisionID := DecisionIDForOperation(opID)
@@ -161,7 +159,7 @@ func (r *Receiver) Send(ctx context.Context, slot ada.OutboxSlot) (ada.DeliveryR
 		}
 	}
 
-	req, swarmID, err := r.buildRepairRequest(slot)
+	req, swarmID, err := r.buildRepairRequest(opID, slot)
 	if err != nil {
 		return ada.DeliveryReceipt{}, err
 	}
@@ -169,16 +167,10 @@ func (r *Receiver) Send(ctx context.Context, slot ada.OutboxSlot) (ada.DeliveryR
 
 	if !found {
 		if _, _, err := r.outbox.CommitVerificationAction(ctx, turnloopapi.VerificationActionSpec{
-			DecisionID:     decisionID,
-			ActionID:       opID,
-			SwarmID:        swarmID,
-			TaskName:       req.Subject.TaskName,
-			ReviewID:       req.Slot.SlotID,
-			PlanHead:       "head-" + shortHex(opID),
-			TriggerEventID: "ada-op-" + opID,
-			SubjectDigest:  req.Subject.SubjectDigest,
-			TaskGeneration: req.Subject.Generation,
-			Now:            now,
+			DecisionID: decisionID, ActionID: opID, SwarmID: swarmID, TaskName: req.Subject.TaskName,
+			ReviewID: req.Slot.SlotID, PlanHead: "head-" + delivery.ShortToken(opID, receiptTokenLen),
+			TriggerEventID: "ada-op-" + opID, SubjectDigest: req.Subject.SubjectDigest,
+			TaskGeneration: req.Subject.Generation, Now: now,
 		}); err != nil {
 			return ada.DeliveryReceipt{}, fmt.Errorf("adapters/nectere: commit turnloop decision: %w", err)
 		}
@@ -200,25 +192,27 @@ func (r *Receiver) Send(ctx context.Context, slot ada.OutboxSlot) (ada.DeliveryR
 	var (
 		applyStatus = turnloopapi.ApplyApplied
 		outStatus   = turnloopapi.OutboxApplied
-		receiptRef  = "nectere-ob:" + shortHex(opID)
+		receiptRef  = delivery.FormatReceiptRef("nectere-ob:", opID, receiptTokenLen)
 	)
 	if r.port != nil {
 		res, pErr := r.port.RepairPendingSlot(ctx, req)
 		if pErr != nil {
 			return ada.DeliveryReceipt{}, fmt.Errorf("adapters/nectere: review port repair: %w", pErr)
 		}
-		if res.ReceiptDigest != "" {
-			receiptRef = res.ReceiptDigest
+		if dig := strings.TrimSpace(res.ReceiptDigest); dig != "" {
+			receiptRef = dig
 		}
-		switch res.Outcome {
-		case evnectere.RepairApplied, evnectere.RepairAlreadyFilled:
+		cls, clsErr := delivery.ClassifyRepairOutcome(res, "")
+		if clsErr != nil {
+			return ada.DeliveryReceipt{}, fmt.Errorf("adapters/nectere: ambiguous review port repair outcome: %w", clsErr)
+		}
+		switch cls.Kind {
+		case delivery.OutcomeApplied, delivery.OutcomeAlreadyFilled:
 			applyStatus = turnloopapi.ApplyApplied
 			outStatus = turnloopapi.OutboxApplied
-		case evnectere.RepairBlocked, evnectere.RepairSuperseded:
+		case delivery.OutcomeBlocked, delivery.OutcomeSuperseded:
 			applyStatus = turnloopapi.ApplyRejected
 			outStatus = turnloopapi.OutboxRejected
-		default:
-			return ada.DeliveryReceipt{}, errors.New("adapters/nectere: ambiguous review port repair outcome")
 		}
 	}
 
@@ -229,58 +223,58 @@ func (r *Receiver) Send(ctx context.Context, slot ada.OutboxSlot) (ada.DeliveryR
 	}
 
 	if err := r.outbox.RecordActionOutcome(ctx, turnloopapi.ActionOutcome{
-		DecisionID: decisionID,
-		ActionID:   opID,
-		Status:     applyStatus,
-		ReceiptRef: receiptRef,
-		RecordedAt: r.clock.Now().UTC(),
+		DecisionID: decisionID, ActionID: opID, Status: applyStatus, ReceiptRef: receiptRef, RecordedAt: r.clock.Now().UTC(),
 	}); err != nil {
 		return ada.DeliveryReceipt{}, fmt.Errorf("adapters/nectere: record outbox outcome: %w", err)
 	}
+	return r.receiptFromAction(turnloopapi.OutboxAction{
+		DecisionID: decisionID, ActionID: opID, SwarmID: swarmID, Status: outStatus, ReceiptRef: receiptRef,
+	}, slot.MaxCost), nil
+}
 
-	updated := turnloopapi.OutboxAction{
-		DecisionID: decisionID,
-		ActionID:   opID,
-		SwarmID:    swarmID,
-		Status:     outStatus,
-		ReceiptRef: receiptRef,
+func (r *Receiver) lookupPortAndHeal(ctx context.Context, swarmID, normID string, rec *turnloopapi.OutboxAction) (effect.Lookup, ada.DeliveryReceipt, error) {
+	if r.port == nil {
+		return effect.Uncertain, ada.DeliveryReceipt{}, nil
 	}
-	return r.receiptFromAction(updated, slot.MaxCost), nil
+	res, lerr := r.port.LookupRepair(ctx, evnectere.ReviewScope{SwarmID: swarmID, CallerPrincipal: r.principal}, normID, "")
+	lookup := reviewwatch.MapRepairLookupToMaterEffect(res, lerr)
+	if lerr != nil {
+		return effect.Uncertain, ada.DeliveryReceipt{}, lerr
+	}
+	if !res.Found || res.Result == nil {
+		return lookup, ada.DeliveryReceipt{}, nil
+	}
+	if rec != nil && (lookup == effect.Applied || lookup == effect.Rejected) {
+		nextStatus := turnloopapi.ApplyApplied
+		if lookup == effect.Rejected {
+			nextStatus = turnloopapi.ApplyRejected
+		}
+		ref := firstNonEmpty(res.Result.ReceiptDigest, delivery.FormatReceiptRef("nectere-rp:", res.Result.CanonicalDigest, receiptTokenLen))
+		_ = r.outbox.RecordActionOutcome(ctx, turnloopapi.ActionOutcome{
+			DecisionID: rec.DecisionID, ActionID: normID, Status: nextStatus, ReceiptRef: ref, RecordedAt: r.clock.Now().UTC(),
+		})
+	}
+	return lookup, r.receiptFromPortResult(normID, *res.Result, r.defaultCost), nil
 }
 
 // Lookup inspects Nectere's real TurnLoop SQLite outbox by exact composite key
 // (decision_id, action_id) and reconciles in-flight rows against the live
 // ReviewPort into Mater's effect.Lookup taxonomy.
 func (r *Receiver) Lookup(ctx context.Context, opID string) (effect.Lookup, ada.DeliveryReceipt, error) {
-	if err := ctx.Err(); err != nil {
-		return effect.Uncertain, ada.DeliveryReceipt{}, err
+	normID, err := delivery.CheckOperation(ctx, opID)
+	if err != nil {
+		return effect.Uncertain, ada.DeliveryReceipt{}, fmt.Errorf("adapters/nectere: %w", err)
 	}
-	opID = strings.TrimSpace(opID)
-	if opID == "" {
-		return effect.Uncertain, ada.DeliveryReceipt{}, errors.New("adapters/nectere: operation ID is required")
-	}
-
-	decisionID := DecisionIDForOperation(opID)
-	rec, found, err := r.outbox.LookupAction(ctx, decisionID, opID)
+	rec, found, err := r.outbox.LookupAction(ctx, DecisionIDForOperation(normID), normID)
 	if err != nil {
 		return effect.Uncertain, ada.DeliveryReceipt{}, fmt.Errorf("adapters/nectere: lookup outbox: %w", err)
 	}
 	if !found {
-		if r.port != nil {
-			scope := evnectere.ReviewScope{SwarmID: r.defaultSwarmID, CallerPrincipal: r.principal}
-			res, lerr := r.port.LookupRepair(ctx, scope, opID, "")
-			lookup := reviewwatch.MapRepairLookupToMaterEffect(res, lerr)
-			if lerr != nil {
-				return effect.Uncertain, ada.DeliveryReceipt{}, lerr
-			}
-			if res.Found && res.Result != nil {
-				return lookup, r.receiptFromPortResult(opID, *res.Result, r.defaultCost), nil
-			}
-			return lookup, ada.DeliveryReceipt{}, nil
+		if r.port == nil {
+			return effect.ProvenAbsent, ada.DeliveryReceipt{}, nil
 		}
-		return effect.ProvenAbsent, ada.DeliveryReceipt{}, nil
+		return r.lookupPortAndHeal(ctx, r.defaultSwarmID, normID, nil)
 	}
-
 	switch rec.Status {
 	case turnloopapi.OutboxApplied:
 		return effect.Applied, r.receiptFromAction(rec, r.defaultCost), nil
@@ -289,84 +283,32 @@ func (r *Receiver) Lookup(ctx context.Context, opID string) (effect.Lookup, ada.
 	case turnloopapi.OutboxPending:
 		return effect.ProvenAbsent, ada.DeliveryReceipt{}, nil
 	case turnloopapi.OutboxDispatched, turnloopapi.OutboxUnknown:
-		if r.port != nil {
-			scope := evnectere.ReviewScope{SwarmID: rec.SwarmID, CallerPrincipal: r.principal}
-			res, lerr := r.port.LookupRepair(ctx, scope, opID, "")
-			lookup := reviewwatch.MapRepairLookupToMaterEffect(res, lerr)
-			if lerr != nil {
-				return effect.Uncertain, ada.DeliveryReceipt{}, lerr
-			}
-			if res.Found && res.Result != nil && (lookup == effect.Applied || lookup == effect.Rejected) {
-				nextStatus := turnloopapi.ApplyApplied
-				if lookup == effect.Rejected {
-					nextStatus = turnloopapi.ApplyRejected
-				}
-				ref := res.Result.ReceiptDigest
-				if ref == "" {
-					ref = "nectere-rp:" + shortHex(res.Result.CanonicalDigest)
-				}
-				_ = r.outbox.RecordActionOutcome(ctx, turnloopapi.ActionOutcome{
-					DecisionID: rec.DecisionID,
-					ActionID:   opID,
-					Status:     nextStatus,
-					ReceiptRef: ref,
-					RecordedAt: r.clock.Now().UTC(),
-				})
-				return lookup, r.receiptFromPortResult(opID, *res.Result, r.defaultCost), nil
-			}
-			return lookup, ada.DeliveryReceipt{}, nil
-		}
-		return effect.Uncertain, ada.DeliveryReceipt{}, nil
+		return r.lookupPortAndHeal(ctx, rec.SwarmID, normID, &rec)
 	default:
 		return effect.Uncertain, ada.DeliveryReceipt{}, nil
 	}
 }
 
-func (r *Receiver) buildRepairRequest(slot ada.OutboxSlot) (evnectere.RepairPendingSlotRequest, string, error) {
+func (r *Receiver) buildRepairRequest(opID string, slot ada.OutboxSlot) (evnectere.RepairPendingSlotRequest, string, error) {
 	var parsed ActionPayload
-	trimmed := strings.TrimSpace(slot.Payload)
-	if strings.HasPrefix(trimmed, "{") {
-		if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
-			return evnectere.RepairPendingSlotRequest{}, "", fmt.Errorf("adapters/nectere: decode action payload: %w", err)
-		}
+	if _, err := delivery.DecodeJSONObjectPrefix(slot.Payload, &parsed, delivery.DecodeOptions{MaxBytes: delivery.DefaultMaxPayloadBytes}); err != nil {
+		return evnectere.RepairPendingSlotRequest{}, "", fmt.Errorf("adapters/nectere: decode action payload: %w", err)
 	}
-	swarmID := strings.TrimSpace(parsed.SwarmID)
-	if swarmID == "" && parsed.Subject != nil {
-		swarmID = strings.TrimSpace(parsed.Subject.SwarmID)
+	var subjSwarm, subjTask, slotRefID string
+	if parsed.Subject != nil {
+		subjSwarm, subjTask = parsed.Subject.SwarmID, parsed.Subject.TaskName
 	}
-	if swarmID == "" {
-		swarmID = r.defaultSwarmID
+	if parsed.Slot != nil {
+		slotRefID = parsed.Slot.SlotID
 	}
-	taskName := strings.TrimSpace(parsed.TaskName)
-	if taskName == "" && parsed.Subject != nil {
-		taskName = strings.TrimSpace(parsed.Subject.TaskName)
-	}
-	if taskName == "" {
-		taskName = sanitizeToken(slot.ActionKind, "turnloop-action")
-	}
-	slotID := strings.TrimSpace(parsed.SlotID)
-	if slotID == "" && parsed.Slot != nil {
-		slotID = strings.TrimSpace(parsed.Slot.SlotID)
-	}
-	if slotID == "" {
-		slotID = sanitizeToken(slot.SlotName, "slot-1")
-	}
-	epoch := parsed.ExpectedEpoch
-	if epoch == 0 {
-		epoch = 1
-	}
-	assignment := strings.TrimSpace(parsed.ExpectedAssignment)
-	if assignment == "" {
-		assignment = "asg-" + sanitizeToken(slot.DecisionID, "initial")
-	}
-	reasonCode := strings.TrimSpace(parsed.ReasonCode)
-	if reasonCode == "" {
-		reasonCode = evnectere.RepairReasonConfirmedTerminalLoss
-	}
-	reasonRef := strings.TrimSpace(parsed.ReasonRef)
-	if reasonRef == "" {
-		reasonRef = sanitizeToken("ada:"+slot.Purpose+":"+slot.Destination, "ada:nectere")
-	}
+	// Preserve explicit IDs/assignments verbatim (TrimSpace only); sanitize only derived fallbacks.
+	swarmID := firstNonEmpty(parsed.SwarmID, subjSwarm, r.defaultSwarmID)
+	taskName := firstNonEmpty(parsed.TaskName, subjTask, delivery.SanitizeToken(slot.ActionKind, "turnloop-action"))
+	slotID := firstNonEmpty(parsed.SlotID, slotRefID, delivery.SanitizeToken(slot.SlotName, "slot-1"))
+	epoch := max(1, parsed.ExpectedEpoch)
+	assignment := firstNonEmpty(parsed.ExpectedAssignment, "asg-"+delivery.SanitizeToken(slot.DecisionID, "initial"))
+	reasonCode := firstNonEmpty(parsed.ReasonCode, evnectere.RepairReasonConfirmedTerminalLoss)
+	reasonRef := firstNonEmpty(parsed.ReasonRef, delivery.SanitizeToken("ada:"+slot.Purpose+":"+slot.Destination, "ada:nectere"))
 
 	var subj evnectere.ReviewSubject
 	if parsed.Subject != nil {
@@ -376,76 +318,71 @@ func (r *Receiver) buildRepairRequest(slot ada.OutboxSlot) (evnectere.RepairPend
 		}
 	} else {
 		subj = evnectere.ReviewSubject{
-			SwarmID:         swarmID,
-			TaskName:        taskName,
-			SubjectDigest:   sanitizeToken(parsed.SubjectDigest, sanitizeToken(slot.InputDigest, "sha256:ada")),
-			Generation:      1,
-			RequiresWitness: true,
+			SwarmID: swarmID, TaskName: taskName, Generation: 1, RequiresWitness: true,
+			SubjectDigest: delivery.SanitizeToken(parsed.SubjectDigest, delivery.SanitizeToken(slot.InputDigest, "sha256:ada")),
 		}
 	}
-	var slotRef evnectere.ReviewSlotRef
+	slotRef := evnectere.ReviewSlotRef{
+		SlotID: slotID, Role: "witness",
+		RequiredFamily: strings.TrimSpace(parsed.RequiredFamily),
+		PinnedReviewer: strings.TrimSpace(parsed.PinnedReviewer),
+	}
 	if parsed.Slot != nil {
 		slotRef = *parsed.Slot
-	} else {
-		slotRef = evnectere.ReviewSlotRef{
-			SlotID:         slotID,
-			Role:           "witness",
-			RequiredFamily: strings.TrimSpace(parsed.RequiredFamily),
-			PinnedReviewer: strings.TrimSpace(parsed.PinnedReviewer),
-		}
 	}
-	req, err := evnectere.NewRepairPendingSlotRequest(slot.OperationID, subj, slotRef, epoch, assignment, reasonRef)
+	req, err := evnectere.NewRepairPendingSlotRequest(opID, subj, slotRef, epoch, assignment, reasonRef)
 	if err != nil {
 		return evnectere.RepairPendingSlotRequest{}, "", err
 	}
 	req.ReasonCode = reasonCode
 	req.RequestedBy = r.principal
 	req.RequestedAt = r.clock.Now().UTC()
+	if err := req.Validate(); err != nil {
+		return evnectere.RepairPendingSlotRequest{}, "", err
+	}
 	return req, swarmID, nil
 }
 
 func (r *Receiver) receiptFromAction(rec turnloopapi.OutboxAction, maxCost int64) ada.DeliveryReceipt {
 	ref := rec.ReceiptRef
 	if ref == "" {
-		ref = "nectere-ob:" + shortHex(rec.ActionID)
+		ref = delivery.FormatReceiptRef("nectere-ob:", rec.ActionID, receiptTokenLen)
 	}
-	rcpt := ada.DeliveryReceipt{
-		OperationID: rec.ActionID,
-		ReceiptRef:  ref,
-	}
+	spec := delivery.ReceiptSpec{OperationID: rec.ActionID, Token: ref}
 	switch rec.Status {
 	case turnloopapi.OutboxApplied:
-		rcpt.Applied = true
-		rcpt.ActualCost = clampCost(r.defaultCost, maxCost)
+		spec.Applied = true
+		spec.ActualCost = delivery.ClampCost(r.defaultCost, maxCost)
 	case turnloopapi.OutboxRejected, turnloopapi.OutboxStale:
-		rcpt.Rejected = true
+		spec.Rejected = true
 	case turnloopapi.OutboxPending:
-		rcpt.Pending = true
+		spec.Pending = true
 	}
-	return rcpt
+	return ada.DeliveryReceipt(delivery.BuildReceipt(spec))
 }
 
 func (r *Receiver) receiptFromPortResult(opID string, res evnectere.RepairPendingSlotResult, maxCost int64) ada.DeliveryReceipt {
-	ref := strings.TrimSpace(res.ReceiptDigest)
-	if ref == "" {
-		ref = "nectere-rp:" + shortHex(res.CanonicalDigest)
+	spec := delivery.ReceiptSpec{OperationID: opID, Token: strings.TrimSpace(res.ReceiptDigest)}
+	if spec.Token == "" {
+		spec.Prefix = "nectere-rp:"
+		spec.Token = res.CanonicalDigest
+		spec.TokenWidth = receiptTokenLen
 	}
-	rcpt := ada.DeliveryReceipt{
-		OperationID: opID,
-		ReceiptRef:  ref,
+	if cls, err := delivery.ClassifyRepairOutcome(res, ""); err == nil {
+		switch cls.Kind {
+		case delivery.OutcomeApplied, delivery.OutcomeAlreadyFilled:
+			spec.Applied = true
+			spec.ActualCost = delivery.ClampCost(r.defaultCost, maxCost)
+		case delivery.OutcomeBlocked, delivery.OutcomeSuperseded:
+			spec.Rejected = true
+		}
 	}
-	switch res.Outcome {
-	case evnectere.RepairApplied, evnectere.RepairAlreadyFilled:
-		rcpt.Applied = true
-		rcpt.ActualCost = clampCost(r.defaultCost, maxCost)
-	case evnectere.RepairBlocked, evnectere.RepairSuperseded:
-		rcpt.Rejected = true
-	}
-	return rcpt
+	return ada.DeliveryReceipt(delivery.BuildReceipt(spec))
 }
 
-// PagedSourceConfig configures a read-only mater/memory.PagedSource backed by
-// Nectere's real TurnLoop SQLite outbox and optional authenticated ReviewPort.
+// PagedSourceConfig configures a read-only mater/memory.SnapshotSource +
+// PagedSource backed by Nectere's real TurnLoop SQLite outbox and optional
+// authenticated ReviewPort.
 type PagedSourceConfig struct {
 	Outbox      *turnloopapi.OutboxStore
 	OutboxPath  string
@@ -457,56 +394,89 @@ type PagedSourceConfig struct {
 	Attribution memory.AttributionKind
 }
 
-// PagedSource implements memory.PagedSource over Nectere's real TurnLoop
-// SQLite outbox tables and optional live ReviewPort snapshots without mutating
-// upstream state.
+// PagedSource implements memory.SnapshotSource and memory.PagedSource over
+// Nectere's public turnloopapi OutboxStore and optional ReviewPort without
+// mutating upstream state.
+//
+// Consistency boundary (turnloopapi v2.4.0 producer gap): public turnloopapi
+// exposes separate LoadOutboxActions, LoadDecisions, and LoadTurnObservations
+// methods without a shared SQLite read transaction. OpenSnapshot performs one
+// build-scoped materialization in SourceModeReplacement using
+// StabilizeOutboxSnapshot (bounded double-read equality + torn-state validation)
+// to detect and retry or reject intra-materialization contention across those
+// three queries. Residual undetectable races: (1) RecordActionOutcome's own
+// non-atomic two-step SQLite write (action_outbox before UpdateDecisionStatus,
+// turnloopapi/outbox.go:524-543) if stable between reads, and (2) symmetric ABA
+// mutations completing outside the read window or across SQLite vs ReviewPort.
 type PagedSource struct {
-	outbox      *turnloopapi.OutboxStore
-	outboxPath  string
-	port        evnectere.ReviewPort
-	swarmID     string
-	principal   string
-	audience    ada.Audience
-	author      string
-	attribution memory.AttributionKind
+	outbox           *turnloopapi.OutboxStore
+	outboxPath       string
+	port             evnectere.ReviewPort
+	swarmID          string
+	principal        string
+	audience         ada.Audience
+	author           string
+	attribution      memory.AttributionKind
+	materializations atomic.Int64
 }
 
-var _ memory.PagedSource = (*PagedSource)(nil)
+var (
+	_ memory.PagedSource     = (*PagedSource)(nil)
+	_ memory.SnapshotSource  = (*PagedSource)(nil)
+	_ memory.SnapshotSession = (*outboxSnapshotSession)(nil)
+)
 
-// NewPagedSource validates cfg and builds a read-only Nectere PagedSource.
+// NewPagedSource validates cfg and builds a read-only Nectere SnapshotSource/PagedSource.
 func NewPagedSource(cfg PagedSourceConfig) (*PagedSource, error) {
 	if cfg.Outbox == nil && strings.TrimSpace(cfg.OutboxPath) == "" && cfg.ReviewPort == nil {
 		return nil, errors.New("adapters/nectere: Outbox, OutboxPath, or ReviewPort is required")
 	}
+	if cfg.ReviewPort != nil && strings.TrimSpace(cfg.SwarmID) == "" {
+		return nil, errors.New("adapters/nectere: SwarmID is required when ReviewPort is set")
+	}
 	if err := cfg.Audience.ToMemoryAudience().Validate(); err != nil {
 		return nil, fmt.Errorf("adapters/nectere: invalid audience: %w", err)
-	}
-	author := strings.TrimSpace(cfg.Author)
-	if author == "" {
-		author = "nectere-turnloop"
 	}
 	attr := cfg.Attribution
 	if attr == "" {
 		attr = memory.AttributionSystem
-	}
-	principal := strings.TrimSpace(cfg.Principal)
-	if principal == "" {
-		principal = defaultPrincipal
 	}
 	return &PagedSource{
 		outbox:      cfg.Outbox,
 		outboxPath:  strings.TrimSpace(cfg.OutboxPath),
 		port:        cfg.ReviewPort,
 		swarmID:     strings.TrimSpace(cfg.SwarmID),
-		principal:   principal,
+		principal:   firstNonEmpty(cfg.Principal, defaultPrincipal),
 		audience:    cfg.Audience,
-		author:      author,
+		author:      firstNonEmpty(cfg.Author, "nectere-turnloop"),
 		attribution: attr,
 	}, nil
 }
 
-// ReadPage reads a deterministic bounded page of TurnLoop outbox rows and
-// optional redacted ReviewPort slot projections without mutating upstream state.
+// Materializations returns the total count of single-pass snapshot materializations
+// executed across OpenSnapshot and direct ReadPage calls.
+func (s *PagedSource) Materializations() int64 {
+	return s.materializations.Load()
+}
+
+// OpenSnapshot materializes one immutable SourceModeReplacement snapshot of the
+// TurnLoop outbox and optional ReviewPort state for the duration of a single build.
+func (s *PagedSource) OpenSnapshot(ctx context.Context, entry memory.SourceEntry, _ memory.PageCursor) (memory.SnapshotSession, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	records, meta, err := s.materializeSnapshot(ctx, entry)
+	if err != nil {
+		return nil, err
+	}
+	return &outboxSnapshotSession{
+		meta:    meta,
+		records: records,
+	}, nil
+}
+
+// ReadPage reads a bounded page for legacy PagedSource callers; direct ReadPage
+// calls with a non-zero PageCursor cannot avoid positional Seq shifts (prefer OpenSnapshot).
 func (s *PagedSource) ReadPage(ctx context.Context, entry memory.SourceEntry, cursor memory.PageCursor, offset int, pageSize int) (memory.SourcePage, error) {
 	if err := ctx.Err(); err != nil {
 		return memory.SourcePage{}, err
@@ -517,50 +487,104 @@ func (s *PagedSource) ReadPage(ctx context.Context, entry memory.SourceEntry, cu
 	if pageSize <= 0 {
 		pageSize = defaultPageSize
 	}
+	records, meta, err := s.materializeSnapshot(ctx, entry)
+	if err != nil {
+		return memory.SourcePage{Inaccessible: true}, err
+	}
+	if meta.SourceMissing {
+		return memory.SourcePage{SourceMissing: true}, nil
+	}
+	filtered := delivery.FilterIncremental(records, cursor)
+	return delivery.SlicePage(filtered, offset, pageSize, memorySchema, meta.Boundary), nil
+}
 
+type outboxSnapshotSession struct {
+	meta    memory.SnapshotMeta
+	records []memory.SourceRecord
+	closed  atomic.Bool
+}
+
+func (s *outboxSnapshotSession) Meta() memory.SnapshotMeta {
+	return s.meta
+}
+
+func (s *outboxSnapshotSession) ReadPage(ctx context.Context, offset int, pageSize int) (memory.SourcePage, error) {
+	if err := ctx.Err(); err != nil {
+		return memory.SourcePage{}, err
+	}
+	if s.closed.Load() {
+		return memory.SourcePage{Inaccessible: true}, fmt.Errorf("%w: adapters/nectere: snapshot session closed", memory.ErrSourceInaccessible)
+	}
+	if offset < 0 {
+		return memory.SourcePage{}, errors.New("adapters/nectere: negative page offset")
+	}
+	if s.meta.SourceMissing {
+		return memory.SourcePage{
+			SourceMissing: true,
+			ReadBoundary:  s.meta.Boundary,
+			Schema:        s.meta.Schema,
+		}, nil
+	}
+	if pageSize <= 0 {
+		pageSize = defaultPageSize
+	}
+	return delivery.SlicePage(s.records, offset, pageSize, s.meta.Schema, s.meta.Boundary), nil
+}
+
+func (s *outboxSnapshotSession) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+
+func (s *PagedSource) materializeSnapshot(ctx context.Context, entry memory.SourceEntry) ([]memory.SourceRecord, memory.SnapshotMeta, error) {
+	s.materializations.Add(1)
 	outbox := s.outbox
-	var closeOutbox func()
 	if outbox == nil && s.outboxPath != "" {
 		if _, err := os.Stat(s.outboxPath); err != nil {
 			if os.IsNotExist(err) {
-				return memory.SourcePage{SourceMissing: true}, nil
+				return nil, memory.SnapshotMeta{SourceID: entry.SourceID, Placement: entry.Placement, Mode: memory.SourceModeReplacement, SourceMissing: true, Schema: memorySchema}, nil
 			}
-			return memory.SourcePage{Inaccessible: true}, err
+			return nil, memory.SnapshotMeta{Inaccessible: true}, err
 		}
 		opened, err := turnloopapi.OpenOutboxStore(ctx, s.outboxPath)
 		if err != nil {
-			return memory.SourcePage{Inaccessible: true}, err
+			return nil, memory.SnapshotMeta{Inaccessible: true}, err
 		}
 		outbox = opened
-		closeOutbox = func() { _ = opened.Close() }
-	}
-	if closeOutbox != nil {
-		defer closeOutbox()
+		defer func() { _ = opened.Close() }()
 	}
 
 	records, err := s.snapshotRecords(ctx, outbox, entry)
 	if err != nil {
-		return memory.SourcePage{Inaccessible: true}, err
+		return nil, memory.SnapshotMeta{Inaccessible: true}, err
 	}
-	filtered := filterIncremental(records, cursor)
-	total := len(filtered)
-	boundary := fmt.Sprintf("nectere:turnloop:total=%d", len(records))
-	if offset >= total {
-		return memory.SourcePage{
-			NextOffset:   offset,
-			HasMore:      false,
-			ReadBoundary: boundary,
-			Schema:       memorySchema,
-		}, nil
+	digest, err := hashSourceRecords(records)
+	if err != nil {
+		return nil, memory.SnapshotMeta{Inaccessible: true}, fmt.Errorf("adapters/nectere: hash snapshot: %w", err)
 	}
-	end := min(offset+pageSize, total)
-	return memory.SourcePage{
-		Records:      filtered[offset:end],
-		NextOffset:   end,
-		HasMore:      end < total,
-		ReadBoundary: boundary,
-		Schema:       memorySchema,
-	}, nil
+	return records, memory.SnapshotMeta{SourceID: entry.SourceID, Placement: entry.Placement, Mode: memory.SourceModeReplacement, Boundary: "nectere:turnloop:sha256=" + digest, Epoch: digest, Schema: memorySchema}, nil
+}
+
+func hashSourceRecords(records []memory.SourceRecord) (string, error) {
+	h := sha256.New()
+	if records == nil {
+		records = []memory.SourceRecord{}
+	}
+	if err := json.NewEncoder(h).Encode(records); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (s *PagedSource) newSourceRecord(entry memory.SourceEntry, recordKey, logicalID, title, body string, version, seq uint64, status memory.RecordStatus, updatedAt, eventTime, recordedTime time.Time, meta map[string]string) memory.SourceRecord {
+	return memory.SourceRecord{
+		SourceID: entry.SourceID, Placement: entry.Placement, Lineage: entry.Lineage, Role: entry.Role,
+		RecordKey: recordKey, LogicalID: logicalID, Version: version, Seq: seq, Status: status,
+		UpdatedAt: updatedAt, EventTime: eventTime, RecordedTime: recordedTime,
+		Tenant: s.audience.Tenant, Subject: s.audience.Subject, Principal: s.audience.Principal,
+		Conversation: s.audience.Conversation, Purpose: s.audience.Purpose, Task: s.audience.Task,
+		Author: s.author, Attribution: s.attribution, Title: title, Body: body, Metadata: meta,
+	}
 }
 
 func (s *PagedSource) snapshotRecords(ctx context.Context, outbox *turnloopapi.OutboxStore, entry memory.SourceEntry) ([]memory.SourceRecord, error) {
@@ -570,18 +594,25 @@ func (s *PagedSource) snapshotRecords(ctx context.Context, outbox *turnloopapi.O
 	build := 0
 
 	if outbox != nil {
-		actions, err := outbox.LoadOutboxActions(ctx, s.swarmID)
+		snap, err := StabilizeOutboxSnapshot(ctx, defaultStabilityAttempts, func(ctx context.Context) (OutboxSnapshot, error) {
+			actions, err := outbox.LoadOutboxActions(ctx, s.swarmID)
+			if err != nil {
+				return OutboxSnapshot{}, err
+			}
+			decisions, err := outbox.LoadDecisions(ctx, s.swarmID)
+			if err != nil {
+				return OutboxSnapshot{}, err
+			}
+			observations, err := outbox.LoadTurnObservations(ctx, s.swarmID)
+			if err != nil {
+				return OutboxSnapshot{}, err
+			}
+			return OutboxSnapshot{Actions: actions, Decisions: decisions, Observations: observations}, nil
+		})
 		if err != nil {
 			return nil, err
 		}
-		decisions, err := outbox.LoadDecisions(ctx, s.swarmID)
-		if err != nil {
-			return nil, err
-		}
-		observations, err := outbox.LoadTurnObservations(ctx, s.swarmID)
-		if err != nil {
-			return nil, err
-		}
+		actions, decisions, observations := snap.Actions, snap.Decisions, snap.Observations
 
 		for _, act := range actions {
 			seq++
@@ -590,42 +621,21 @@ func (s *PagedSource) snapshotRecords(ctx context.Context, outbox *turnloopapi.O
 			if act.Status.IsTerminal() {
 				status = memory.RecordClosed
 			}
-			claimRef := "nectere-action-" + act.ActionID
-			out = append(out, memory.SourceRecord{
-				SourceID:     entry.SourceID,
-				Placement:    entry.Placement,
-				Lineage:      entry.Lineage,
-				Role:         entry.Role,
-				RecordKey:    "nectere:action:" + act.DecisionID + ":" + act.ActionID,
-				LogicalID:    "nectere:action:" + act.ActionID,
-				Version:      max(1, uint64(act.Attempts)),
-				Seq:          seq,
-				Status:       status,
-				UpdatedAt:    act.UpdatedAt,
-				EventTime:    act.CreatedAt,
-				RecordedTime: act.UpdatedAt,
-				Tenant:       s.audience.Tenant,
-				Subject:      s.audience.Subject,
-				Principal:    s.audience.Principal,
-				Conversation: s.audience.Conversation,
-				Purpose:      s.audience.Purpose,
-				Task:         s.audience.Task,
-				Author:       s.author,
-				Attribution:  s.attribution,
-				Title:        "nectere outbox action " + act.ActionID,
-				Body:         fmt.Sprintf("swarm=%s decision=%s kind=%s status=%s receipt=%s", act.SwarmID, act.DecisionID, act.Kind, act.Status, act.ReceiptRef),
-				ClaimRef:     claimRef,
-				Supersedes:   prevClaim,
-				Build:        build,
-				Metadata: map[string]string{
-					"kind":        "turnloop_action",
-					"swarm_id":    act.SwarmID,
-					"decision_id": act.DecisionID,
-					"action_id":   act.ActionID,
-					"status":      string(act.Status),
-					"receipt_ref": act.ReceiptRef,
+			// Preserve full composite (decision_id, action_id) identity injectively
+			// (escape "%" before ":" and "|") in RecordKey, LogicalID, and ClaimRef.
+			compositeKey := ActionCompositeKey(act.DecisionID, act.ActionID)
+			claimRef := "nectere-action-" + compositeKey
+			rec := s.newSourceRecord(entry, "nectere:action:"+compositeKey, "nectere:action:"+compositeKey,
+				"nectere outbox action "+act.ActionID,
+				fmt.Sprintf("swarm=%s decision=%s kind=%s status=%s receipt=%s", act.SwarmID, act.DecisionID, act.Kind, act.Status, act.ReceiptRef),
+				max(1, uint64(act.Attempts)), seq, status, act.UpdatedAt, act.CreatedAt, act.UpdatedAt,
+				map[string]string{
+					"kind": "turnloop_action", "swarm_id": act.SwarmID, "decision_id": act.DecisionID,
+					"action_id": act.ActionID, "status": string(act.Status), "receipt_ref": act.ReceiptRef,
 				},
-			})
+			)
+			rec.ClaimRef, rec.Supersedes, rec.Build = claimRef, prevClaim, build
+			out = append(out, rec)
 			prevClaim = claimRef
 		}
 
@@ -635,79 +645,36 @@ func (s *PagedSource) snapshotRecords(ctx context.Context, outbox *turnloopapi.O
 			if dec.Status == turnloopapi.DecisionSettled || dec.Status == turnloopapi.DecisionStaleRebased || dec.Status == turnloopapi.DecisionStaleExhausted {
 				status = memory.RecordClosed
 			}
-			out = append(out, memory.SourceRecord{
-				SourceID:     entry.SourceID,
-				Placement:    entry.Placement,
-				Lineage:      entry.Lineage,
-				Role:         entry.Role,
-				RecordKey:    "nectere:decision:" + dec.DecisionID,
-				LogicalID:    "nectere:decision:" + dec.DecisionID,
-				Version:      1,
-				Seq:          seq,
-				Status:       status,
-				UpdatedAt:    dec.UpdatedAt,
-				EventTime:    dec.CreatedAt,
-				RecordedTime: dec.UpdatedAt,
-				Tenant:       s.audience.Tenant,
-				Subject:      s.audience.Subject,
-				Principal:    s.audience.Principal,
-				Conversation: s.audience.Conversation,
-				Purpose:      s.audience.Purpose,
-				Task:         s.audience.Task,
-				Author:       s.author,
-				Attribution:  s.attribution,
-				Title:        "nectere decision " + dec.DecisionID,
-				Body:         fmt.Sprintf("swarm=%s trigger=%s status=%s policy=%s", dec.SwarmID, dec.TriggerEventID, dec.Status, dec.PolicyVersion),
-				Metadata: map[string]string{
-					"kind":        "turnloop_decision",
-					"swarm_id":    dec.SwarmID,
-					"decision_id": dec.DecisionID,
-					"status":      string(dec.Status),
+			key := "nectere:decision:" + escapeKeyComponent(dec.DecisionID)
+			out = append(out, s.newSourceRecord(entry, key, key, "nectere decision "+dec.DecisionID,
+				fmt.Sprintf("swarm=%s trigger=%s status=%s policy=%s", dec.SwarmID, dec.TriggerEventID, dec.Status, dec.PolicyVersion),
+				1, seq, status, dec.UpdatedAt, dec.CreatedAt, dec.UpdatedAt,
+				map[string]string{
+					"kind": "turnloop_decision", "swarm_id": dec.SwarmID,
+					"decision_id": dec.DecisionID, "status": string(dec.Status),
 				},
-			})
+			))
 		}
 
 		for _, obs := range observations {
 			seq++
-			recKey := fmt.Sprintf("nectere:observation:%s:%s", obs.Source, obs.EventID)
-			out = append(out, memory.SourceRecord{
-				SourceID:     entry.SourceID,
-				Placement:    entry.Placement,
-				Lineage:      entry.Lineage,
-				Role:         entry.Role,
-				RecordKey:    recKey,
-				LogicalID:    recKey,
-				Version:      1,
-				Seq:          seq,
-				Status:       memory.RecordClosed,
-				UpdatedAt:    obs.RecordedAt,
-				EventTime:    obs.ObservedAt,
-				RecordedTime: obs.RecordedAt,
-				Tenant:       s.audience.Tenant,
-				Subject:      s.audience.Subject,
-				Principal:    s.audience.Principal,
-				Conversation: s.audience.Conversation,
-				Purpose:      s.audience.Purpose,
-				Task:         s.audience.Task,
-				Author:       s.author,
-				Attribution:  s.attribution,
-				Title:        "nectere turn observation " + obs.EventID,
-				Body:         fmt.Sprintf("swarm=%s runtime=%s phase=%s member=%s", obs.SwarmID, obs.Runtime, obs.Phase, obs.MemberName),
-				Metadata: map[string]string{
-					"kind":     "turn_observation",
-					"swarm_id": obs.SwarmID,
-					"event_id": obs.EventID,
-					"phase":    obs.Phase,
+			recKey := "nectere:observation:" + ActionCompositeKey(obs.Source, obs.EventID)
+			out = append(out, s.newSourceRecord(entry, recKey, recKey, "nectere turn observation "+obs.EventID,
+				fmt.Sprintf("swarm=%s runtime=%s phase=%s member=%s", obs.SwarmID, obs.Runtime, obs.Phase, obs.MemberName),
+				1, seq, memory.RecordClosed, obs.RecordedAt, obs.ObservedAt, obs.RecordedAt,
+				map[string]string{
+					"kind": "turn_observation", "swarm_id": obs.SwarmID,
+					"event_id": obs.EventID, "phase": obs.Phase,
 				},
-			})
+			))
 		}
 	}
 
-	if s.port != nil && s.swarmID != "" {
-		snap, err := s.port.SnapshotReviews(ctx, evnectere.ReviewScope{
-			SwarmID:         s.swarmID,
-			CallerPrincipal: s.principal,
-		})
+	if s.port != nil {
+		if s.swarmID == "" {
+			return nil, errors.New("adapters/nectere: SwarmID is required when ReviewPort is set")
+		}
+		snap, err := s.port.SnapshotReviews(ctx, evnectere.ReviewScope{SwarmID: s.swarmID, CallerPrincipal: s.principal})
 		if err != nil {
 			return nil, err
 		}
@@ -722,110 +689,130 @@ func (s *PagedSource) snapshotRecords(ctx context.Context, outbox *turnloopapi.O
 			if sl.Status == evnectere.SlotSettled || sl.Status == evnectere.SlotFilled || sl.Status == evnectere.SlotSuperseded {
 				status = memory.RecordClosed
 			}
-			out = append(out, memory.SourceRecord{
-				SourceID:     entry.SourceID,
-				Placement:    entry.Placement,
-				Lineage:      entry.Lineage,
-				Role:         entry.Role,
-				RecordKey:    "nectere:reviewslot:" + sk,
-				LogicalID:    "nectere:reviewslot:" + sk,
-				Version:      max(1, sl.Epoch),
-				Seq:          seq,
-				Status:       status,
-				UpdatedAt:    sl.UpdatedAt,
-				EventTime:    sl.UpdatedAt,
-				RecordedTime: sl.UpdatedAt,
-				Tenant:       s.audience.Tenant,
-				Subject:      s.audience.Subject,
-				Principal:    s.audience.Principal,
-				Conversation: s.audience.Conversation,
-				Purpose:      s.audience.Purpose,
-				Task:         s.audience.Task,
-				Author:       s.author,
-				Attribution:  s.attribution,
-				Title:        "nectere review slot " + sl.Slot.SlotID,
-				Body:         fmt.Sprintf("swarm=%s task=%s slot=%s status=%s epoch=%d", sl.Subject.SwarmID, sl.Subject.TaskName, sl.Slot.SlotID, sl.Status, sl.Epoch),
-				Metadata: map[string]string{
-					"kind":     "review_port_slot",
-					"swarm_id": sl.Subject.SwarmID,
-					"slot_id":  sl.Slot.SlotID,
-					"status":   string(sl.Status),
+			key := "nectere:reviewslot:" + sk
+			out = append(out, s.newSourceRecord(entry, key, key, "nectere review slot "+sl.Slot.SlotID,
+				fmt.Sprintf("swarm=%s task=%s slot=%s status=%s epoch=%d", sl.Subject.SwarmID, sl.Subject.TaskName, sl.Slot.SlotID, sl.Status, sl.Epoch),
+				max(1, sl.Epoch), seq, status, sl.UpdatedAt, sl.UpdatedAt, sl.UpdatedAt,
+				map[string]string{
+					"kind": "review_port_slot", "swarm_id": sl.Subject.SwarmID,
+					"slot_id": sl.Slot.SlotID, "status": string(sl.Status),
 				},
-			})
+			))
 		}
 	}
 
 	return out, nil
 }
 
-func filterIncremental(records []memory.SourceRecord, cursor memory.PageCursor) []memory.SourceRecord {
-	if cursor.HighWaterSeq == 0 && len(cursor.OpenKeys) == 0 {
-		return records
+const defaultStabilityAttempts = 3
+
+// OutboxSnapshot holds the three turnloopapi tables loaded during one materialization pass.
+type OutboxSnapshot struct {
+	Actions      []turnloopapi.OutboxAction
+	Decisions    []turnloopapi.DecisionRecord
+	Observations []turnloopapi.TurnObservation
+}
+
+// StabilizeOutboxSnapshot invokes fetch up to attempts+1 times until two consecutive reads
+// are identical and pass ValidateOutboxSnapshotConsistency, failing closed with ErrSnapshotDrift.
+func StabilizeOutboxSnapshot(ctx context.Context, attempts int, fetch func(context.Context) (OutboxSnapshot, error)) (OutboxSnapshot, error) {
+	if attempts <= 0 {
+		attempts = defaultStabilityAttempts
 	}
-	openSet := make(map[string]struct{}, len(cursor.OpenKeys))
-	for _, k := range cursor.OpenKeys {
-		openSet[k] = struct{}{}
-	}
-	var out []memory.SourceRecord
-	for _, rec := range records {
-		if rec.Seq > cursor.HighWaterSeq {
-			out = append(out, rec)
+	var (
+		prev    OutboxSnapshot
+		hasPrev bool
+		lastErr error
+	)
+	for range attempts + 1 {
+		if err := ctx.Err(); err != nil {
+			return OutboxSnapshot{}, err
+		}
+		curr, err := fetch(ctx)
+		if err != nil {
+			return OutboxSnapshot{}, err
+		}
+		if verr := ValidateOutboxSnapshotConsistency(curr.Actions, curr.Decisions); verr != nil {
+			lastErr, hasPrev = verr, false
 			continue
 		}
-		if _, ok := openSet[rec.RecordKey]; ok {
-			out = append(out, rec)
+		if hasPrev && outboxSnapshotsEqual(prev, curr) {
+			return curr, nil
+		}
+		prev, hasPrev, lastErr = curr, true, nil
+	}
+	if lastErr != nil {
+		return OutboxSnapshot{}, lastErr
+	}
+	return OutboxSnapshot{}, fmt.Errorf("%w: %w: adapters/nectere: outbox changed across %d stability attempts", memory.ErrSourceInaccessible, memory.ErrSnapshotDrift, attempts)
+}
+
+func outboxSnapshotsEqual(a, b OutboxSnapshot) bool {
+	return slices.EqualFunc(a.Actions, b.Actions, func(x, y turnloopapi.OutboxAction) bool {
+		return x.DecisionID == y.DecisionID && x.ActionID == y.ActionID && x.SwarmID == y.SwarmID &&
+			x.SeqOrder == y.SeqOrder && x.Kind == y.Kind && x.TaskName == y.TaskName &&
+			x.ReviewID == y.ReviewID && x.Status == y.Status && x.Attempts == y.Attempts &&
+			x.Reason == y.Reason && x.ReceiptRef == y.ReceiptRef && x.CreatedAt.Equal(y.CreatedAt) && x.UpdatedAt.Equal(y.UpdatedAt)
+	}) && slices.EqualFunc(a.Decisions, b.Decisions, func(x, y turnloopapi.DecisionRecord) bool {
+		return x.DecisionID == y.DecisionID && x.SwarmID == y.SwarmID && x.TriggerSource == y.TriggerSource &&
+			x.TriggerEventID == y.TriggerEventID && x.SnapshotID == y.SnapshotID && x.SnapshotDigest == y.SnapshotDigest &&
+			x.PolicyVersion == y.PolicyVersion && x.Status == y.Status && x.CreatedAt.Equal(y.CreatedAt) && x.UpdatedAt.Equal(y.UpdatedAt)
+	}) && slices.EqualFunc(a.Observations, b.Observations, func(x, y turnloopapi.TurnObservation) bool {
+		return x.Source == y.Source && x.EventID == y.EventID && x.SwarmID == y.SwarmID &&
+			x.RootSwarmID == y.RootSwarmID && x.Runtime == y.Runtime && x.SessionIncarnation == y.SessionIncarnation &&
+			x.MemberName == y.MemberName && x.MemberRole == y.MemberRole && x.LogicalTurnID == y.LogicalTurnID &&
+			x.Phase == y.Phase && x.MonotonicSeq == y.MonotonicSeq && x.TaskName == y.TaskName &&
+			x.TaskGeneration == y.TaskGeneration && x.ObservedAt.Equal(y.ObservedAt) && x.RecordedAt.Equal(y.RecordedAt)
+	})
+}
+
+// ValidateOutboxSnapshotConsistency rejects observable torn state between
+// LoadOutboxActions and LoadDecisions before snapshot record conversion or hashing.
+// A DecisionSettled paired with any non-terminal OutboxAction (!Status.IsTerminal())
+// is impossible except via torn read or store corruption and fails closed with ErrSnapshotDrift.
+// Partial commits (terminal action + DecisionCommitted) remain valid.
+func ValidateOutboxSnapshotConsistency(actions []turnloopapi.OutboxAction, decisions []turnloopapi.DecisionRecord) error {
+	settled := make(map[string]turnloopapi.DecisionRecord, len(decisions))
+	for _, dec := range decisions {
+		if dec.Status == turnloopapi.DecisionSettled {
+			settled[dec.DecisionID] = dec
 		}
 	}
-	return out
+	for _, act := range actions {
+		if dec, ok := settled[act.DecisionID]; ok && !act.Status.IsTerminal() {
+			return fmt.Errorf(
+				"%w: %w: adapters/nectere: torn outbox snapshot: decision %q (%s) has non-terminal action %q (%s)",
+				memory.ErrSourceInaccessible, memory.ErrSnapshotDrift, dec.DecisionID, dec.Status, act.ActionID, act.Status,
+			)
+		}
+	}
+	return nil
+}
+
+func escapeKeyComponent(s string) string {
+	s = strings.ReplaceAll(s, "%", "%25")
+	s = strings.ReplaceAll(s, ":", "%3A")
+	return strings.ReplaceAll(s, "|", "%7C")
+}
+
+// ActionCompositeKey encodes a (decisionID, actionID) pair injectively by escaping
+// "%" before ":" and "|", preventing delimiter collisions such as ("a:b","c") vs ("a","b:c").
+func ActionCompositeKey(decisionID, actionID string) string {
+	return escapeKeyComponent(decisionID) + ":" + escapeKeyComponent(actionID)
 }
 
 func portSlotKey(subj evnectere.ReviewSubject, slotID string) string {
 	return fmt.Sprintf("%s|%s|%s|%s|%d|%d|%s",
-		subj.SwarmID, subj.TaskName, subj.ProtocolID, subj.StageID,
-		subj.Generation, subj.Revision, slotID)
+		escapeKeyComponent(subj.SwarmID), escapeKeyComponent(subj.TaskName),
+		escapeKeyComponent(subj.ProtocolID), escapeKeyComponent(subj.StageID),
+		subj.Generation, subj.Revision, escapeKeyComponent(slotID))
 }
 
-func shortHex(s string) string {
-	if len(s) >= 12 {
-		return s[:12]
-	}
-	if s == "" {
-		return "none"
-	}
-	return s
-}
-
-func clampCost(defaultCost, maxCost int64) int64 {
-	if maxCost <= 0 {
-		if defaultCost > 0 {
-			return defaultCost
-		}
-		return 0
-	}
-	if defaultCost <= 0 || defaultCost > maxCost {
-		return maxCost
-	}
-	return defaultCost
-}
-
-func sanitizeToken(raw, fallback string) string {
-	var b strings.Builder
-	for _, r := range strings.TrimSpace(raw) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-			b.WriteRune(r)
-		case r == '-' || r == '_' || r == ':' || r == '.' || r == '#':
-			b.WriteRune(r)
-		default:
-			b.WriteByte('_')
-		}
-		if b.Len() >= 120 {
-			break
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
 		}
 	}
-	out := strings.Trim(b.String(), "._")
-	if out == "" {
-		return fallback
-	}
-	return out
+	return ""
 }

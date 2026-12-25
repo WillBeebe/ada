@@ -306,9 +306,10 @@ func TestEventumEndToEndCrashRecoveryAndMemoryRebuild(t *testing.T) {
 		Task:         "audit-1",
 	}
 	src, err := adaeventum.NewPagedSource(adaeventum.PagedSourceConfig{
-		Store:    evStore3,
-		SwarmID:  "swm-ev-1",
-		Audience: aud,
+		Store:     evStore3,
+		StorePath: evDBPath,
+		SwarmID:   "swm-ev-1",
+		Audience:  aud,
 	})
 	if err != nil {
 		t.Fatalf("NewPagedSource() failed: %v", err)

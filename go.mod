@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/WillBeebe/eventum v0.3.0
-	github.com/WillBeebe/mater v0.3.0
+	github.com/WillBeebe/mater v0.3.1-0.20261225181841-b2fd4b5bf56c
 	github.com/WillBeebe/memoria v0.2.0
 	github.com/WillBeebe/memoria/mater v0.3.0
 	github.com/WillBeebe/nectere/v2 v2.4.0

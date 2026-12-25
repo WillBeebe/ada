@@ -1,24 +1,33 @@
 // Package eventum implements Catena Ada's live Eventum adapter: an ada.Receiver
-// and a read-only mater/memory.PagedSource backed by Eventum's real WAL SQLite
-// reviewwatch store and optional ReviewPort boundary.
+// and a read-only mater/memory.SnapshotSource + PagedSource backed by Eventum's
+// real WAL SQLite reviewwatch store and optional ReviewPort boundary.
 package eventum
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/WillBeebe/ada"
+	"github.com/WillBeebe/ada/adapters/internal/delivery"
 	evnectere "github.com/WillBeebe/eventum/adapter/nectere"
 	"github.com/WillBeebe/eventum/contract"
 	"github.com/WillBeebe/eventum/reviewwatch"
 	"github.com/WillBeebe/mater/effect"
 	"github.com/WillBeebe/mater/memory"
+	_ "modernc.org/sqlite"
 )
 
 const (
@@ -26,6 +35,7 @@ const (
 	defaultPrincipal = "ada-eventum-adapter"
 	defaultPageSize  = 64
 	memorySchema     = "eventum.reviewwatch.memory/v1"
+	snapshotEpoch    = "eventum:reviewwatch:v1"
 )
 
 // RepairPayload optionally encodes explicit Eventum/Nectere review repair
@@ -133,10 +143,10 @@ func (r *Receiver) Executions(opID string) int {
 // Send persists an Eventum repair intent in SQLite before executing the
 // downstream side effect (or ReviewPort repair) and recording its outcome.
 func (r *Receiver) Send(ctx context.Context, slot ada.OutboxSlot) (ada.DeliveryReceipt, error) {
-	if err := ctx.Err(); err != nil {
+	if err := delivery.CheckContext(ctx); err != nil {
 		return ada.DeliveryReceipt{}, err
 	}
-	if strings.TrimSpace(slot.OperationID) == "" {
+	if _, err := delivery.NormalizeOperationID(slot.OperationID); err != nil {
 		return ada.DeliveryReceipt{}, errors.New("adapters/eventum: slot operation ID is required")
 	}
 
@@ -226,8 +236,8 @@ func (r *Receiver) Send(ctx context.Context, slot ada.OutboxSlot) (ada.DeliveryR
 		if err != nil {
 			return ada.DeliveryReceipt{}, fmt.Errorf("adapters/eventum: review port repair: %w", err)
 		}
-		if res.Outcome == evnectere.RepairUnknown {
-			return ada.DeliveryReceipt{}, errors.New("adapters/eventum: ambiguous repair outcome")
+		if _, cerr := delivery.ClassifyRepairOutcome(res, digest); cerr != nil {
+			return ada.DeliveryReceipt{}, fmt.Errorf("adapters/eventum: repair outcome: %w", cerr)
 		}
 	} else {
 		res = evnectere.RepairPendingSlotResult{
@@ -236,9 +246,9 @@ func (r *Receiver) Send(ctx context.Context, slot ada.OutboxSlot) (ada.DeliveryR
 			Outcome:         evnectere.RepairApplied,
 			SlotStatus:      evnectere.SlotPending,
 			Epoch:           req.ExpectedEpoch + 1,
-			AssignmentID:    "asg-" + digest[:12],
+			AssignmentID:    "asg-" + delivery.ShortToken(digest, 12),
 			ReviewerID:      req.Slot.PinnedReviewer,
-			ReceiptDigest:   "evtm:" + digest[:16],
+			ReceiptDigest:   delivery.FormatReceiptRef("evtm:", digest, 16),
 			ReasonRef:       req.ReasonRef,
 			RecordedAt:      r.clock.Now().UTC(),
 		}
@@ -259,10 +269,10 @@ func (r *Receiver) Send(ctx context.Context, slot ada.OutboxSlot) (ada.DeliveryR
 // Lookup inspects Eventum's durable SQLite store (and optional ReviewPort when
 // an intent is in flight) to classify opID into Mater's effect.Lookup taxonomy.
 func (r *Receiver) Lookup(ctx context.Context, opID string) (effect.Lookup, ada.DeliveryReceipt, error) {
-	if err := ctx.Err(); err != nil {
+	if err := delivery.CheckContext(ctx); err != nil {
 		return effect.Uncertain, ada.DeliveryReceipt{}, err
 	}
-	if strings.TrimSpace(opID) == "" {
+	if _, err := delivery.NormalizeOperationID(opID); err != nil {
 		return effect.Uncertain, ada.DeliveryReceipt{}, errors.New("adapters/eventum: operation ID is required")
 	}
 
@@ -274,14 +284,20 @@ func (r *Receiver) Lookup(ctx context.Context, opID string) (effect.Lookup, ada.
 		if r.port != nil {
 			scope := evnectere.ReviewScope{SwarmID: r.defaultSwarmID, CallerPrincipal: r.principal}
 			res, lerr := r.port.LookupRepair(ctx, scope, opID, "")
-			lookup := reviewwatch.MapRepairLookupToMaterEffect(res, lerr)
 			if lerr != nil {
 				return effect.Uncertain, ada.DeliveryReceipt{}, lerr
 			}
-			if res.Found && res.Result != nil {
-				return lookup, r.receiptFromResult(opID, *res.Result, r.defaultCost), nil
+			if !res.Found {
+				return effect.ProvenAbsent, ada.DeliveryReceipt{}, nil
 			}
-			return lookup, ada.DeliveryReceipt{}, nil
+			if res.Result == nil {
+				return effect.Uncertain, ada.DeliveryReceipt{}, nil
+			}
+			cls, cerr := delivery.ClassifyRepairOutcome(*res.Result, "")
+			if cerr != nil {
+				return effect.Uncertain, ada.DeliveryReceipt{}, cerr
+			}
+			return delivery.OutcomeToLookup(cls, false), r.receiptFromResult(opID, *res.Result, r.defaultCost), nil
 		}
 		return effect.ProvenAbsent, ada.DeliveryReceipt{}, nil
 	}
@@ -303,11 +319,21 @@ func (r *Receiver) Lookup(ctx context.Context, opID string) (effect.Lookup, ada.
 	case reviewwatch.IntentSentUnknown:
 		if r.port != nil {
 			res, lerr := r.port.LookupRepair(ctx, intent.Request.Scope, opID, intent.CanonicalDigest)
-			lookup := reviewwatch.MapRepairLookupToMaterEffect(res, lerr)
 			if lerr != nil {
 				return effect.Uncertain, ada.DeliveryReceipt{}, lerr
 			}
-			if res.Found && res.Result != nil && (lookup == effect.Applied || lookup == effect.Rejected) {
+			if !res.Found {
+				return effect.ProvenAbsent, ada.DeliveryReceipt{}, nil
+			}
+			if res.Result == nil {
+				return effect.Uncertain, ada.DeliveryReceipt{}, nil
+			}
+			cls, cerr := delivery.ClassifyRepairOutcome(*res.Result, intent.CanonicalDigest)
+			if cerr != nil {
+				return effect.Uncertain, ada.DeliveryReceipt{}, cerr
+			}
+			lookup := delivery.OutcomeToLookup(cls, false)
+			if lookup == effect.Applied || lookup == effect.Rejected {
 				if ob, hasOb, obErr := r.store.GetObligation(ctx, intent.SlotKey); obErr == nil && hasOb {
 					_ = r.persistResolution(ctx, &intent, &ob, *res.Result)
 				}
@@ -363,36 +389,31 @@ func (r *Receiver) persistResolution(ctx context.Context, intent *reviewwatch.Re
 
 func (r *Receiver) buildRepairRequest(slot ada.OutboxSlot) (evnectere.RepairPendingSlotRequest, error) {
 	var parsed RepairPayload
-	trimmed := strings.TrimSpace(slot.Payload)
-	if strings.HasPrefix(trimmed, "{") {
-		if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
-			return evnectere.RepairPendingSlotRequest{}, fmt.Errorf("adapters/eventum: decode repair payload: %w", err)
-		}
+	if _, err := delivery.DecodeJSONObjectPrefix(slot.Payload, &parsed, delivery.DecodeOptions{MaxBytes: delivery.DefaultMaxPayloadBytes}); err != nil {
+		return evnectere.RepairPendingSlotRequest{}, fmt.Errorf("adapters/eventum: decode repair payload: %w", err)
 	}
 
+	// Preserve explicit IDs/assignments verbatim (TrimSpace only); sanitize only derived fallbacks.
 	swarmID := strings.TrimSpace(parsed.SwarmID)
 	if swarmID == "" {
 		swarmID = r.defaultSwarmID
 	}
 	taskName := strings.TrimSpace(parsed.TaskName)
 	if taskName == "" {
-		taskName = sanitizeToken(slot.ActionKind, "task")
+		taskName = delivery.SanitizeToken(slot.ActionKind, "task")
 	}
 	slotID := strings.TrimSpace(parsed.SlotID)
 	if slotID == "" {
-		slotID = sanitizeToken(slot.SlotName, "slot-1")
+		slotID = delivery.SanitizeToken(slot.SlotName, "slot-1")
 	}
 	subjectDigest := strings.TrimSpace(parsed.SubjectDigest)
 	if subjectDigest == "" {
-		subjectDigest = sanitizeToken(slot.InputDigest, "sha256:ada")
+		subjectDigest = delivery.SanitizeToken(slot.InputDigest, "sha256:ada")
 	}
-	epoch := parsed.ExpectedEpoch
-	if epoch == 0 {
-		epoch = 1
-	}
+	epoch := max(1, parsed.ExpectedEpoch)
 	assignment := strings.TrimSpace(parsed.ExpectedAssignment)
 	if assignment == "" {
-		assignment = "asg-" + sanitizeToken(slot.DecisionID, "initial")
+		assignment = "asg-" + delivery.SanitizeToken(slot.DecisionID, "initial")
 	}
 	reasonCode := strings.TrimSpace(parsed.ReasonCode)
 	if reasonCode == "" {
@@ -400,7 +421,7 @@ func (r *Receiver) buildRepairRequest(slot ada.OutboxSlot) (evnectere.RepairPend
 	}
 	reasonRef := strings.TrimSpace(parsed.ReasonRef)
 	if reasonRef == "" {
-		reasonRef = sanitizeToken("ada:"+slot.Purpose+":"+slot.Destination, "ada:repair")
+		reasonRef = delivery.SanitizeToken("ada:"+slot.Purpose+":"+slot.Destination, "ada:repair")
 	}
 
 	var subj evnectere.ReviewSubject
@@ -439,6 +460,9 @@ func (r *Receiver) buildRepairRequest(slot ada.OutboxSlot) (evnectere.RepairPend
 	req.ReasonCode = reasonCode
 	req.RequestedBy = r.principal
 	req.RequestedAt = r.clock.Now().UTC()
+	if err := req.Validate(); err != nil {
+		return evnectere.RepairPendingSlotRequest{}, err
+	}
 	return req, nil
 }
 
@@ -446,67 +470,105 @@ func (r *Receiver) receiptFromIntent(intent reviewwatch.RepairIntent, maxCost in
 	if intent.Result != nil {
 		return r.receiptFromResult(intent.EffectKey, *intent.Result, maxCost)
 	}
-	rcpt := ada.DeliveryReceipt{
+	applied := intent.Outcome == evnectere.RepairApplied || intent.Outcome == evnectere.RepairAlreadyFilled
+	rejected := intent.Outcome == evnectere.RepairBlocked || intent.Outcome == evnectere.RepairSuperseded
+	var actualCost int64
+	if applied {
+		actualCost = delivery.ClampCost(r.defaultCost, maxCost)
+	}
+	rcpt := ada.DeliveryReceipt(delivery.BuildReceipt(delivery.ReceiptSpec{
 		OperationID: intent.EffectKey,
-		ReceiptRef:  "evtm:" + shortDigest(intent.CanonicalDigest),
-	}
-	switch intent.Outcome {
-	case evnectere.RepairApplied, evnectere.RepairAlreadyFilled:
-		rcpt.Applied = true
-		rcpt.ActualCost = clampCost(r.defaultCost, maxCost)
-	case evnectere.RepairBlocked, evnectere.RepairSuperseded:
-		rcpt.Rejected = true
-	}
+		Prefix:      "evtm:",
+		Token:       intent.CanonicalDigest,
+		TokenWidth:  16,
+		Applied:     applied,
+		Rejected:    rejected,
+		ActualCost:  actualCost,
+	}))
+	rcpt.OperationID = intent.EffectKey
 	return rcpt
 }
 
 func (r *Receiver) receiptFromResult(opID string, res evnectere.RepairPendingSlotResult, maxCost int64) ada.DeliveryReceipt {
-	ref := strings.TrimSpace(res.ReceiptDigest)
-	if ref == "" {
-		ref = "evtm:" + shortDigest(res.CanonicalDigest)
+	applied := res.Outcome == evnectere.RepairApplied || res.Outcome == evnectere.RepairAlreadyFilled
+	rejected := res.Outcome == evnectere.RepairBlocked || res.Outcome == evnectere.RepairSuperseded
+	var actualCost int64
+	if applied {
+		actualCost = delivery.ClampCost(r.defaultCost, maxCost)
 	}
-	rcpt := ada.DeliveryReceipt{
+	token := strings.TrimSpace(res.CanonicalDigest)
+	if token == "" {
+		token = res.EffectKey
+	}
+	rcpt := ada.DeliveryReceipt(delivery.BuildReceipt(delivery.ReceiptSpec{
 		OperationID: opID,
-		ReceiptRef:  ref,
-	}
-	switch res.Outcome {
-	case evnectere.RepairApplied, evnectere.RepairAlreadyFilled:
-		rcpt.Applied = true
-		rcpt.ActualCost = clampCost(r.defaultCost, maxCost)
-	case evnectere.RepairBlocked, evnectere.RepairSuperseded:
-		rcpt.Rejected = true
+		Prefix:      "evtm:",
+		Token:       token,
+		TokenWidth:  16,
+		Applied:     applied,
+		Rejected:    rejected,
+		ActualCost:  actualCost,
+	}))
+	rcpt.OperationID = opID
+	if ref := strings.TrimSpace(res.ReceiptDigest); ref != "" {
+		rcpt.ReceiptRef = ref
 	}
 	return rcpt
 }
 
-// PagedSourceConfig configures a read-only mater/memory.PagedSource backed by
-// Eventum's durable reviewwatch SQLite store.
+// PagedSourceConfig configures a read-only Eventum SnapshotSource and/or
+// PagedSource backed by Eventum's durable reviewwatch SQLite store.
+//
+// Because github.com/WillBeebe/eventum v0.3.0's *reviewwatch.SQLiteStore does
+// not export Path(), DB(), or BeginTx(), consistent SnapshotSource builds
+// require StorePath or DB (*sql.DB).
 type PagedSourceConfig struct {
 	Store       *reviewwatch.SQLiteStore
 	StorePath   string
+	DB          *sql.DB
 	SwarmID     string
 	Audience    ada.Audience
 	Author      string
 	Attribution memory.AttributionKind
 }
 
-// PagedSource implements memory.PagedSource over Eventum's reviewwatch SQLite
-// obligations, repair intents, and decision logs without mutating the store.
+// PagedSource implements memory.SnapshotSource and memory.PagedSource over
+// Eventum's reviewwatch SQLite obligations, repair intents, and decision logs
+// using a single read-only SQLite transaction per build with real decision IDs
+// when StorePath or DB is set. Plain Store-only configurations retain legacy
+// direct ReadPage listing while failing closed in OpenSnapshot.
 type PagedSource struct {
 	store       *reviewwatch.SQLiteStore
+	db          *sql.DB
 	storePath   string
 	swarmID     string
 	audience    ada.Audience
 	author      string
 	attribution memory.AttributionKind
+
+	openCount  atomic.Int64
+	closeCount atomic.Int64
 }
 
-var _ memory.PagedSource = (*PagedSource)(nil)
+var (
+	_ memory.PagedSource                            = (*PagedSource)(nil)
+	_ memory.SnapshotSource                         = (*PagedSource)(nil)
+	_ func(PagedSourceConfig) (*PagedSource, error) = NewPagedSource
+	_ func(PagedSourceConfig) (*PagedSource, error) = NewSnapshotSource
+	_ *reviewwatch.SQLiteStore                      = PagedSourceConfig{}.Store
+)
 
-// NewPagedSource validates cfg and constructs a read-only Eventum PagedSource.
+func (s *PagedSource) hasSnapshotBackend() bool {
+	return s.db != nil || s.storePath != ""
+}
+
+// NewPagedSource validates cfg and constructs an Eventum *PagedSource.
+// Snapshot builds (OpenSnapshot) require StorePath or DB (*sql.DB); plain
+// Store-only configs retain direct ReadPage compatibility and fail closed on
+// OpenSnapshot.
 func NewPagedSource(cfg PagedSourceConfig) (*PagedSource, error) {
-	if cfg.Store == nil && strings.TrimSpace(cfg.StorePath) == "" {
-		return nil, errors.New("adapters/eventum: Store or StorePath is required")
+	if cfg.Store == nil && cfg.DB == nil && strings.TrimSpace(cfg.StorePath) == "" {
+		return nil, errors.New("adapters/eventum: Store, DB, or StorePath is required")
 	}
 	if err := cfg.Audience.ToMemoryAudience().Validate(); err != nil {
 		return nil, fmt.Errorf("adapters/eventum: invalid audience: %w", err)
@@ -521,6 +583,7 @@ func NewPagedSource(cfg PagedSourceConfig) (*PagedSource, error) {
 	}
 	return &PagedSource{
 		store:       cfg.Store,
+		db:          cfg.DB,
 		storePath:   strings.TrimSpace(cfg.StorePath),
 		swarmID:     strings.TrimSpace(cfg.SwarmID),
 		audience:    cfg.Audience,
@@ -529,10 +592,73 @@ func NewPagedSource(cfg PagedSourceConfig) (*PagedSource, error) {
 	}, nil
 }
 
-// ReadPage reads a deterministic bounded snapshot page from Eventum's SQLite
-// reviewwatch store without modifying any upstream state.
+// NewSnapshotSource validates cfg and constructs a *PagedSource implementing
+// memory.SnapshotSource, failing eagerly with memory.ErrSourceInaccessible
+// unless cfg provides StorePath or DB (*sql.DB).
+func NewSnapshotSource(cfg PagedSourceConfig) (*PagedSource, error) {
+	src, err := NewPagedSource(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if !src.hasSnapshotBackend() {
+		return nil, fmt.Errorf("%w: adapters/eventum: Store-only config lacks read transaction or SQLite path (set StorePath or DB; reviewwatch v0.3.0 SQLiteStore exports no Path/DB/BeginTx)", memory.ErrSourceInaccessible)
+	}
+	return src, nil
+}
+
+// OpenCount returns the number of snapshot sessions opened from this source.
+func (s *PagedSource) OpenCount() int { return int(s.openCount.Load()) }
+
+// CloseCount returns the number of opened snapshot sessions that were closed.
+func (s *PagedSource) CloseCount() int { return int(s.closeCount.Load()) }
+
+type decisionRow struct {
+	id  int64
+	rec reviewwatch.DecisionRecord
+}
+
+// OpenSnapshot acquires a single consistent point-in-time SQLite transaction
+// snapshot of Eventum's tables with real decision IDs.
+func (s *PagedSource) OpenSnapshot(ctx context.Context, entry memory.SourceEntry, _ memory.PageCursor) (memory.SnapshotSession, error) {
+	if err := delivery.CheckContext(ctx); err != nil {
+		return nil, err
+	}
+	records, boundary, missing, err := s.acquireSnapshot(ctx, entry)
+	if err != nil {
+		return nil, err
+	}
+	s.openCount.Add(1)
+	if missing {
+		return &snapshotSession{
+			parent: s,
+			meta: memory.SnapshotMeta{
+				SourceID:      entry.SourceID,
+				Placement:     entry.Placement,
+				Mode:          memory.SourceModeReplacement,
+				SourceMissing: true,
+			},
+		}, nil
+	}
+	return &snapshotSession{
+		parent: s,
+		meta: memory.SnapshotMeta{
+			SourceID:  entry.SourceID,
+			Placement: entry.Placement,
+			Mode:      memory.SourceModeReplacement,
+			Boundary:  boundary,
+			Epoch:     snapshotEpoch,
+			Schema:    memorySchema,
+		},
+		records: records,
+	}, nil
+}
+
+// ReadPage serves bounded pages. When StorePath or DB is configured, ReadPage
+// reads through a single snapshot transaction (applying delivery.FilterIncremental
+// over positional snapshot Seq when cursor is non-zero). When only Store is set,
+// ReadPage preserves legacy direct listing without enabling OpenSnapshot.
 func (s *PagedSource) ReadPage(ctx context.Context, entry memory.SourceEntry, cursor memory.PageCursor, offset int, pageSize int) (memory.SourcePage, error) {
-	if err := ctx.Err(); err != nil {
+	if err := delivery.CheckContext(ctx); err != nil {
 		return memory.SourcePage{}, err
 	}
 	if offset < 0 {
@@ -541,70 +667,301 @@ func (s *PagedSource) ReadPage(ctx context.Context, entry memory.SourceEntry, cu
 	if pageSize <= 0 {
 		pageSize = defaultPageSize
 	}
-
-	store := s.store
-	var closeStore func()
-	if store == nil {
-		if _, err := os.Stat(s.storePath); err != nil {
-			if os.IsNotExist(err) {
-				return memory.SourcePage{SourceMissing: true}, nil
-			}
-			return memory.SourcePage{Inaccessible: true}, err
-		}
-		opened, err := reviewwatch.OpenSQLite(ctx, s.storePath, reviewwatch.SQLiteOptions{})
-		if err != nil {
-			return memory.SourcePage{Inaccessible: true}, err
-		}
-		store = opened
-		closeStore = func() { _ = opened.Close() }
-	}
-	if closeStore != nil {
-		defer closeStore()
+	if !s.hasSnapshotBackend() {
+		return s.readLegacyStorePage(ctx, entry, cursor, offset, pageSize)
 	}
 
-	records, err := s.snapshotRecords(ctx, store, entry)
+	sess, err := s.OpenSnapshot(ctx, entry, cursor)
 	if err != nil {
 		return memory.SourcePage{Inaccessible: true}, err
 	}
-	filtered := filterIncremental(records, cursor)
-	total := len(filtered)
-	boundary := fmt.Sprintf("eventum:reviewwatch:total=%d", len(records))
-	if offset >= total {
-		return memory.SourcePage{
-			NextOffset:   offset,
-			HasMore:      false,
-			ReadBoundary: boundary,
-			Schema:       memorySchema,
-		}, nil
+	defer func() { _ = sess.Close() }()
+
+	evSess := sess.(*snapshotSession)
+	if evSess.meta.SourceMissing {
+		return memory.SourcePage{SourceMissing: true}, nil
 	}
-	end := min(offset+pageSize, total)
-	return memory.SourcePage{
-		Records:      filtered[offset:end],
-		NextOffset:   end,
-		HasMore:      end < total,
-		ReadBoundary: boundary,
-		Schema:       memorySchema,
-	}, nil
+	filtered := delivery.FilterIncremental(evSess.records, cursor)
+	return cloneSourcePage(delivery.SlicePage(filtered, offset, pageSize, evSess.meta.Schema, evSess.meta.Boundary)), nil
 }
 
-func (s *PagedSource) snapshotRecords(ctx context.Context, store *reviewwatch.SQLiteStore, entry memory.SourceEntry) ([]memory.SourceRecord, error) {
-	intents, err := store.ListRepairIntents(ctx, s.swarmID)
-	if err != nil {
-		return nil, err
+func (s *PagedSource) readLegacyStorePage(ctx context.Context, entry memory.SourceEntry, cursor memory.PageCursor, offset int, pageSize int) (memory.SourcePage, error) {
+	if s.store == nil {
+		return memory.SourcePage{Inaccessible: true}, fmt.Errorf("%w: adapters/eventum: legacy Store handle is nil", memory.ErrSourceInaccessible)
 	}
-	obligations, err := store.ListObligations(ctx, s.swarmID)
+	intents, err := s.store.ListRepairIntents(ctx, s.swarmID)
 	if err != nil {
-		return nil, err
+		return memory.SourcePage{Inaccessible: true}, err
 	}
-	decisions, err := store.ListDecisionLogs(ctx, s.swarmID)
+	obligations, err := s.store.ListObligations(ctx, s.swarmID)
 	if err != nil {
-		return nil, err
+		return memory.SourcePage{Inaccessible: true}, err
+	}
+	decList, err := s.store.ListDecisionLogs(ctx, s.swarmID)
+	if err != nil {
+		return memory.SourcePage{Inaccessible: true}, err
+	}
+	decisions := make([]decisionRow, len(decList))
+	for i, dec := range decList {
+		decisions[i] = decisionRow{id: int64(i + 1), rec: dec}
+	}
+	records := s.buildSnapshotRecords(entry, intents, obligations, decisions)
+	filtered := delivery.FilterIncremental(records, cursor)
+	boundary := fmt.Sprintf("eventum:reviewwatch:total=%d", len(records))
+	return cloneSourcePage(delivery.SlicePage(filtered, offset, pageSize, memorySchema, boundary)), nil
+}
+
+type snapshotSession struct {
+	parent  *PagedSource
+	meta    memory.SnapshotMeta
+	records []memory.SourceRecord
+
+	mu     sync.Mutex
+	closed bool
+}
+
+func (sess *snapshotSession) Meta() memory.SnapshotMeta { return sess.meta }
+
+func (sess *snapshotSession) ReadPage(ctx context.Context, offset int, pageSize int) (memory.SourcePage, error) {
+	if err := delivery.CheckContext(ctx); err != nil {
+		return memory.SourcePage{}, err
+	}
+	sess.mu.Lock()
+	closed := sess.closed
+	recs := sess.records
+	sess.mu.Unlock()
+	if closed {
+		return memory.SourcePage{Inaccessible: true}, fmt.Errorf("%w: snapshot session closed", memory.ErrSourceInaccessible)
+	}
+	if sess.meta.SourceMissing {
+		return memory.SourcePage{SourceMissing: true}, nil
+	}
+	if offset < 0 {
+		return memory.SourcePage{Inaccessible: true}, fmt.Errorf("%w: negative offset %d", memory.ErrSourceInaccessible, offset)
+	}
+	if pageSize <= 0 {
+		pageSize = defaultPageSize
+	}
+	return cloneSourcePage(delivery.SlicePage(recs, offset, pageSize, sess.meta.Schema, sess.meta.Boundary)), nil
+}
+
+func (sess *snapshotSession) Close() error {
+	sess.mu.Lock()
+	if sess.closed {
+		sess.mu.Unlock()
+		return nil
+	}
+	sess.closed = true
+	sess.records = nil
+	sess.mu.Unlock()
+	if sess.parent != nil {
+		sess.parent.closeCount.Add(1)
+	}
+	return nil
+}
+
+func cloneSourcePage(pg memory.SourcePage) memory.SourcePage {
+	for i := range pg.Records {
+		if pg.Records[i].AccessLabels != nil {
+			cp := make([]string, len(pg.Records[i].AccessLabels))
+			copy(cp, pg.Records[i].AccessLabels)
+			pg.Records[i].AccessLabels = cp
+		}
+		if pg.Records[i].Metadata != nil {
+			pg.Records[i].Metadata = maps.Clone(pg.Records[i].Metadata)
+		}
+	}
+	return pg
+}
+
+func (s *PagedSource) acquireSnapshot(ctx context.Context, entry memory.SourceEntry) ([]memory.SourceRecord, string, bool, error) {
+	if !s.hasSnapshotBackend() {
+		return nil, "", false, fmt.Errorf("%w: adapters/eventum: Store-only PagedSource lacks read transaction or SQLite path for consistent snapshot (set StorePath or DB; reviewwatch v0.3.0 SQLiteStore exports no Path/DB/BeginTx)", memory.ErrSourceInaccessible)
+	}
+	if s.storePath != "" {
+		if err := checkSQLiteNonSymlink(s.storePath); err != nil {
+			return nil, "", false, err
+		}
+	}
+	var (
+		intents     []reviewwatch.RepairIntent
+		obligations []reviewwatch.ReviewObligation
+		decisions   []decisionRow
+		missing     bool
+		err         error
+	)
+	switch {
+	case s.db != nil:
+		intents, obligations, decisions, err = querySnapshotFromDB(ctx, s.db, s.swarmID)
+	default:
+		intents, obligations, decisions, missing, err = loadFromReadOnlySQLiteAt(ctx, s.storePath, s.swarmID)
+	}
+	if err != nil {
+		return nil, "", false, err
+	}
+	if missing {
+		return nil, "", true, nil
+	}
+	records := s.buildSnapshotRecords(entry, intents, obligations, decisions)
+	return records, computeSnapshotBoundary(s.swarmID, records), false, nil
+}
+
+func checkSQLiteNonSymlink(path string) error {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		absPath = path
+	}
+	for _, candidate := range []string{path, path + "-wal", path + "-shm", absPath, absPath + "-wal", absPath + "-shm"} {
+		if info, lerr := os.Lstat(candidate); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: adapters/eventum: refusing symlink store path %q", memory.ErrSourceInaccessible, candidate)
+		}
+	}
+	return nil
+}
+
+func sqliteReadOnlyDSN(path string) string {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		absPath = path
+	}
+	q := url.Values{}
+	q.Set("mode", "ro")
+	q.Add("_pragma", "busy_timeout(5000)")
+	u := url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(absPath),
+		RawQuery: q.Encode(),
+	}
+	return u.String()
+}
+
+func loadFromReadOnlySQLiteAt(ctx context.Context, path, swarmID string) ([]reviewwatch.RepairIntent, []reviewwatch.ReviewObligation, []decisionRow, bool, error) {
+	if err := checkSQLiteNonSymlink(path); err != nil {
+		return nil, nil, nil, false, err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil, nil, true, nil
+		}
+		return nil, nil, nil, false, err
+	}
+	if info.IsDir() {
+		return nil, nil, nil, false, fmt.Errorf("%w: adapters/eventum: store path %q is a directory", memory.ErrSourceInaccessible, path)
 	}
 
+	dsn := sqliteReadOnlyDSN(path)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	intents, obligations, decisions, err := querySnapshotFromDB(ctx, db, swarmID)
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
+	return intents, obligations, decisions, false, nil
+}
+
+func querySnapshotFromDB(ctx context.Context, db *sql.DB, swarmID string) ([]reviewwatch.RepairIntent, []reviewwatch.ReviewObligation, []decisionRow, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	return querySnapshotInTx(ctx, tx, swarmID)
+}
+
+func querySnapshotInTx(ctx context.Context, tx *sql.Tx, swarmID string) ([]reviewwatch.RepairIntent, []reviewwatch.ReviewObligation, []decisionRow, error) {
+	intents, err := queryJSONTable(ctx, tx, "repair_intents", "effect_key", swarmID, func(raw string) (reviewwatch.RepairIntent, error) {
+		var v reviewwatch.RepairIntent
+		err := json.Unmarshal([]byte(raw), &v)
+		return v, err
+	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	obligations, err := queryJSONTable(ctx, tx, "review_obligations", "slot_key", swarmID, func(raw string) (reviewwatch.ReviewObligation, error) {
+		var v reviewwatch.ReviewObligation
+		err := json.Unmarshal([]byte(raw), &v)
+		return v, err
+	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	decQuery := `SELECT id, payload_json FROM decision_logs`
+	var args []any
+	if swarmID != "" {
+		decQuery += ` WHERE swarm_id = ?`
+		args = append(args, swarmID)
+	}
+	decQuery += ` ORDER BY id ASC`
+	rows, err := tx.QueryContext(ctx, decQuery, args...)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var decisions []decisionRow
+	for rows.Next() {
+		var id int64
+		var raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, nil, nil, err
+		}
+		var rec reviewwatch.DecisionRecord
+		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+			return nil, nil, nil, err
+		}
+		decisions = append(decisions, decisionRow{id: id, rec: rec})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, nil, err
+	}
+	return intents, obligations, decisions, nil
+}
+
+func queryJSONTable[T any](ctx context.Context, tx *sql.Tx, table, orderCol, swarmID string, decode func(string) (T, error)) ([]T, error) {
+	query := fmt.Sprintf("SELECT payload_json FROM %s", table)
+	var args []any
+	if swarmID != "" {
+		query += ` WHERE swarm_id = ?`
+		args = append(args, swarmID)
+	}
+	query += fmt.Sprintf(" ORDER BY %s ASC", orderCol)
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []T
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		item, err := decode(raw)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (s *PagedSource) buildSnapshotRecords(
+	entry memory.SourceEntry,
+	intents []reviewwatch.RepairIntent,
+	obligations []reviewwatch.ReviewObligation,
+	decisions []decisionRow,
+) []memory.SourceRecord {
 	sort.Slice(intents, func(i, j int) bool { return intents[i].EffectKey < intents[j].EffectKey })
 	sort.Slice(obligations, func(i, j int) bool { return obligations[i].SlotKey < obligations[j].SlotKey })
 
-	var out []memory.SourceRecord
+	out := make([]memory.SourceRecord, 0, len(intents)+len(obligations)+len(decisions))
 	var seq uint64
 	var prevClaim string
 	build := 0
@@ -697,9 +1054,9 @@ func (s *PagedSource) snapshotRecords(ctx context.Context, store *reviewwatch.SQ
 		})
 	}
 
-	for i, dec := range decisions {
+	for _, dec := range decisions {
 		seq++
-		recKey := fmt.Sprintf("eventum:decision:%06d:%s", i+1, dec.SlotKey)
+		recKey := fmt.Sprintf("eventum:decision:%06d:%s", dec.id, dec.rec.SlotKey)
 		out = append(out, memory.SourceRecord{
 			SourceID:     entry.SourceID,
 			Placement:    entry.Placement,
@@ -710,9 +1067,9 @@ func (s *PagedSource) snapshotRecords(ctx context.Context, store *reviewwatch.SQ
 			Version:      1,
 			Seq:          seq,
 			Status:       memory.RecordClosed,
-			UpdatedAt:    dec.EvaluatedAt,
-			EventTime:    dec.EvaluatedAt,
-			RecordedTime: dec.EvaluatedAt,
+			UpdatedAt:    dec.rec.EvaluatedAt,
+			EventTime:    dec.rec.EvaluatedAt,
+			RecordedTime: dec.rec.EvaluatedAt,
 			Tenant:       s.audience.Tenant,
 			Subject:      s.audience.Subject,
 			Principal:    s.audience.Principal,
@@ -721,82 +1078,29 @@ func (s *PagedSource) snapshotRecords(ctx context.Context, store *reviewwatch.SQ
 			Task:         s.audience.Task,
 			Author:       s.author,
 			Attribution:  s.attribution,
-			Title:        "eventum decision " + dec.Action,
-			Body:         fmt.Sprintf("slot=%s action=%s state=%s outcome=%s explanation=%s", dec.SlotKey, dec.Action, dec.State, dec.RepairOutcome, dec.Explanation),
+			Title:        "eventum decision " + dec.rec.Action,
+			Body:         fmt.Sprintf("slot=%s action=%s state=%s outcome=%s explanation=%s", dec.rec.SlotKey, dec.rec.Action, dec.rec.State, dec.rec.RepairOutcome, dec.rec.Explanation),
 			Metadata: map[string]string{
 				"kind":       "decision_log",
-				"slot_key":   dec.SlotKey,
-				"action":     dec.Action,
-				"effect_key": dec.EffectKey,
+				"slot_key":   dec.rec.SlotKey,
+				"action":     dec.rec.Action,
+				"effect_key": dec.rec.EffectKey,
 			},
 		})
 	}
-
-	return out, nil
+	return out
 }
 
-func filterIncremental(records []memory.SourceRecord, cursor memory.PageCursor) []memory.SourceRecord {
-	if cursor.HighWaterSeq == 0 && len(cursor.OpenKeys) == 0 {
-		return records
-	}
-	openSet := make(map[string]struct{}, len(cursor.OpenKeys))
-	for _, k := range cursor.OpenKeys {
-		openSet[k] = struct{}{}
-	}
-	var out []memory.SourceRecord
+func computeSnapshotBoundary(swarmID string, records []memory.SourceRecord) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(snapshotEpoch))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(swarmID))
+	_, _ = h.Write([]byte{0})
 	for _, rec := range records {
-		if rec.Seq > cursor.HighWaterSeq {
-			out = append(out, rec)
-			continue
-		}
-		if _, ok := openSet[rec.RecordKey]; ok {
-			out = append(out, rec)
-		}
+		b, _ := json.Marshal(rec)
+		_, _ = h.Write(b)
+		_, _ = h.Write([]byte{'\n'})
 	}
-	return out
-}
-
-func clampCost(defaultCost, maxCost int64) int64 {
-	if maxCost <= 0 {
-		if defaultCost > 0 {
-			return defaultCost
-		}
-		return 0
-	}
-	if defaultCost <= 0 || defaultCost > maxCost {
-		return maxCost
-	}
-	return defaultCost
-}
-
-func shortDigest(d string) string {
-	if len(d) >= 16 {
-		return d[:16]
-	}
-	if d == "" {
-		return "none"
-	}
-	return d
-}
-
-func sanitizeToken(raw, fallback string) string {
-	var b strings.Builder
-	for _, r := range strings.TrimSpace(raw) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-			b.WriteRune(r)
-		case r == '-' || r == '_' || r == ':' || r == '.' || r == '#':
-			b.WriteRune(r)
-		default:
-			b.WriteByte('_')
-		}
-		if b.Len() >= 120 {
-			break
-		}
-	}
-	out := strings.Trim(b.String(), "._")
-	if out == "" {
-		return fallback
-	}
-	return out
+	return "eventum:reviewwatch:replacement:sha256=" + hex.EncodeToString(h.Sum(nil))[:32]
 }

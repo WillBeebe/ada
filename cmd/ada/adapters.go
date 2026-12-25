@@ -402,7 +402,7 @@ func verifyEventumAdapter(ctx context.Context, stateDir string) (adapterReport, 
 	}
 
 	aud := ada.Audience{Tenant: "catena", Subject: swarmID, Principal: "cli", Conversation: "cli", Purpose: "repair", Task: "verify"}
-	src1, err := adaeventum.NewPagedSource(adaeventum.PagedSourceConfig{Store: evStore3, SwarmID: swarmID, Audience: aud})
+	src1, err := adaeventum.NewPagedSource(adaeventum.PagedSourceConfig{Store: evStore3, StorePath: evDBPath, SwarmID: swarmID, Audience: aud})
 	if err != nil {
 		return adapterReport{}, err
 	}

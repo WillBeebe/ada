@@ -12,20 +12,33 @@ import (
 	"sync"
 
 	"github.com/WillBeebe/mater"
+	"github.com/WillBeebe/mater/durable"
 	"github.com/WillBeebe/mater/effect"
 )
 
 // Sentinel errors for durable Ada Obligation store operations.
 var (
-	ErrIntakeConflict   = errors.New("ada: conflicting request binding for existing request key")
-	ErrOwnerBusy        = errors.New("ada: obligation store owner already active")
-	ErrOwnerMismatch    = errors.New("ada: obligation store owner mismatch")
-	ErrScopeMismatch    = errors.New("ada: durable store scope mismatch")
-	ErrSlotNotFound     = errors.New("ada: outbox slot not found")
-	ErrDuplicateSlot    = errors.New("ada: duplicate outbox slot operation ID in decision")
-	ErrInvalidSlotState = errors.New("ada: invalid outbox slot state transition")
-	ErrNoPendingBridge  = errors.New("ada: no pending checkpoint bridge intent")
+	ErrIntakeConflict        = errors.New("ada: conflicting request binding for existing request key")
+	ErrOwnerBusy             = errors.New("ada: obligation store owner already active")
+	ErrOwnerMismatch         = errors.New("ada: obligation store owner mismatch")
+	ErrScopeMismatch         = errors.New("ada: durable store scope mismatch")
+	ErrSlotNotFound          = errors.New("ada: outbox slot not found")
+	ErrDuplicateSlot         = errors.New("ada: duplicate outbox slot operation ID in decision")
+	ErrInvalidSlotState      = errors.New("ada: invalid outbox slot state transition")
+	ErrNoPendingBridge       = errors.New("ada: no pending checkpoint bridge intent")
+	ErrDurabilityQuarantined = errors.New("ada: durable store quarantined pending reconciliation")
 )
+
+// DurabilityQuarantine records an ambiguous post-rename durability failure
+// whose visible disk state must be reconciled before further mutations occur.
+type DurabilityQuarantine struct {
+	Active    bool            `json:"active"`
+	Operation string          `json:"operation,omitempty"`
+	Phase     durable.Phase   `json:"phase,omitempty"`
+	Outcome   durable.Outcome `json:"outcome,omitempty"`
+	OpIDs     []string        `json:"opIds,omitempty"`
+	Reason    string          `json:"reason,omitempty"`
+}
 
 // SlotStatus tracks the durable lifecycle of one planned external effect slot.
 type SlotStatus string
@@ -113,14 +126,17 @@ type persistedObligationState struct {
 
 // DurableStore is a pure-Go, concurrency-safe durable store for Ada's Obligation
 // host. When dir is non-empty, every state transition persists atomically via
-// temp-file write + fsync + rename + directory fsync.
+// mater/durable.Replacer (temp-file write + fsync + close + rename + dir fsync)
+// with phase-aware rollback and post-rename durability quarantine.
 type DurableStore struct {
-	mu     sync.Mutex
-	dir    string
-	active bool
-	owner  mater.Owner
-	budget *mater.BudgetLedger
-	state  persistedObligationState
+	mu         sync.Mutex
+	dir        string
+	replacer   *durable.Replacer
+	active     bool
+	owner      mater.Owner
+	budget     *mater.BudgetLedger
+	state      persistedObligationState
+	quarantine DurabilityQuarantine
 }
 
 const obligationStateFile = "obligation_state.json"
@@ -161,79 +177,185 @@ func OpenDurableStore(dir string, scope mater.Scope, totalBudget int64) (*Durabl
 		if err := os.MkdirAll(s.dir, 0o755); err != nil {
 			return nil, fmt.Errorf("ada: mkdir state dir: %w", err)
 		}
-		path := filepath.Join(s.dir, obligationStateFile)
-		raw, err := os.ReadFile(path)
-		if err == nil {
-			var loaded persistedObligationState
-			if err := json.Unmarshal(raw, &loaded); err != nil {
-				return nil, fmt.Errorf("ada: decode durable store: %w", err)
-			}
-			if loaded.Scope != scope {
-				return nil, fmt.Errorf("%w: disk=%+v want=%+v", ErrScopeMismatch, loaded.Scope, scope)
-			}
-			if loaded.Budget.Total != totalBudget {
-				return nil, fmt.Errorf("%w: disk total=%d configured=%d", mater.ErrInvalidBudget, loaded.Budget.Total, totalBudget)
-			}
-			if err := s.budget.Restore(loaded.Budget); err != nil {
-				return nil, fmt.Errorf("ada: restore budget ledger: %w", err)
-			}
-			if loaded.Requests == nil {
-				loaded.Requests = make(map[string]IntakeRecord)
-			}
-			if loaded.Decisions == nil {
-				loaded.Decisions = make(map[string]DecisionRecord)
-			}
-			if loaded.Outbox == nil {
-				loaded.Outbox = make(map[string]OutboxSlot)
-			}
-			loaded.Budget = s.budget.Snapshot()
+		loaded, found, err := loadPersistedObligationState(s.dir, scope, totalBudget, s.budget)
+		if err != nil {
+			return nil, err
+		}
+		if found {
 			s.state = loaded
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("ada: read durable store: %w", err)
 		}
 	}
 
 	return s, nil
 }
 
-func (s *DurableStore) persistLocked() error {
-	if s.dir == "" {
+func loadPersistedObligationState(dir string, scope mater.Scope, totalBudget int64, dstBudget *mater.BudgetLedger) (persistedObligationState, bool, error) {
+	path := filepath.Join(dir, obligationStateFile)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return persistedObligationState{}, false, nil
+		}
+		return persistedObligationState{}, false, fmt.Errorf("ada: read durable store: %w", err)
+	}
+	var loaded persistedObligationState
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		return persistedObligationState{}, false, fmt.Errorf("ada: decode durable store: %w", err)
+	}
+	if loaded.Scope != scope {
+		return persistedObligationState{}, false, fmt.Errorf("%w: disk=%+v want=%+v", ErrScopeMismatch, loaded.Scope, scope)
+	}
+	if loaded.Budget.Total != totalBudget {
+		return persistedObligationState{}, false, fmt.Errorf("%w: disk total=%d configured=%d", mater.ErrInvalidBudget, loaded.Budget.Total, totalBudget)
+	}
+	// Validate budget invariants on a scratch ledger first so invalid disk state
+	// never corrupts dstBudget.
+	checkLedger, err := mater.NewBudgetLedger(totalBudget)
+	if err != nil {
+		return persistedObligationState{}, false, fmt.Errorf("ada: restore budget ledger: %w", err)
+	}
+	if err := checkLedger.Restore(loaded.Budget); err != nil {
+		return persistedObligationState{}, false, fmt.Errorf("ada: restore budget ledger: %w", err)
+	}
+	if err := dstBudget.Restore(loaded.Budget); err != nil {
+		return persistedObligationState{}, false, fmt.Errorf("ada: restore budget ledger: %w", err)
+	}
+	if loaded.Requests == nil {
+		loaded.Requests = make(map[string]IntakeRecord)
+	}
+	if loaded.Decisions == nil {
+		loaded.Decisions = make(map[string]DecisionRecord)
+	}
+	if loaded.Outbox == nil {
+		loaded.Outbox = make(map[string]OutboxSlot)
+	}
+	loaded.Budget = dstBudget.Snapshot()
+	return loaded, true, nil
+}
+
+func cloneCheckpointExt(ext *mater.CheckpointExtension) *mater.CheckpointExtension {
+	if ext == nil {
 		return nil
+	}
+	cp := *ext
+	return &cp
+}
+
+func (s *DurableStore) setReplacer(r *durable.Replacer) {
+	s.mu.Lock()
+	s.replacer = r
+	s.mu.Unlock()
+}
+
+func (s *DurableStore) checkNotQuarantinedLocked() error {
+	if !s.quarantine.Active {
+		return nil
+	}
+	if len(s.quarantine.OpIDs) > 0 {
+		return fmt.Errorf("%w: %s (%s) ops=%v", ErrDurabilityQuarantined, s.quarantine.Operation, s.quarantine.Phase, s.quarantine.OpIDs)
+	}
+	return fmt.Errorf("%w: %s (%s)", ErrDurabilityQuarantined, s.quarantine.Operation, s.quarantine.Phase)
+}
+
+func (s *DurableStore) enterQuarantineLocked(operation string, phase durable.Phase, outcome durable.Outcome, err error, opIDs ...string) {
+	seen := make(map[string]struct{}, len(opIDs))
+	cleaned := make([]string, 0, len(opIDs))
+	for _, id := range opIDs {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			cleaned = append(cleaned, id)
+		}
+	}
+	slices.Sort(cleaned)
+	s.quarantine = DurabilityQuarantine{
+		Active:    true,
+		Operation: operation,
+		Phase:     phase,
+		Outcome:   outcome,
+		OpIDs:     cleaned,
+		Reason:    err.Error(),
+	}
+}
+
+// Quarantine reports whether the store is quarantined following an ambiguous
+// post-rename durability failure and returns a snapshot of the quarantine details.
+func (s *DurableStore) Quarantine() (DurabilityQuarantine, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.quarantine.Active {
+		return DurabilityQuarantine{}, false
+	}
+	cp := s.quarantine
+	cp.OpIDs = slices.Clone(s.quarantine.OpIDs)
+	return cp, true
+}
+
+// ReconcileDurability confirms parent directory durability via SyncDir,
+// reloads and validates the authoritative on-disk obligation_state.json and
+// BudgetLedger, synchronizes in-memory state with disk, and clears quarantine.
+// If directory sync or disk validation fails, quarantine remains active.
+func (s *DurableStore) ReconcileDurability() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.quarantine.Active {
+		return nil
+	}
+	if s.dir == "" {
+		s.quarantine = DurabilityQuarantine{}
+		return nil
+	}
+	if err := s.replacer.SyncDir(s.dir); err != nil {
+		return fmt.Errorf("ada: reconcile dir sync: %w: %w", durable.ErrDurabilityUnknown, err)
+	}
+	loaded, found, err := loadPersistedObligationState(s.dir, s.state.Scope, s.budget.Total(), s.budget)
+	if err != nil {
+		return fmt.Errorf("ada: reconcile state reload: %w", err)
+	}
+	if !found {
+		return fmt.Errorf("ada: reconcile state reload: %w: %w", durable.ErrDurabilityUnknown, os.ErrNotExist)
+	}
+	s.state = loaded
+	if s.active && s.owner.Epoch != s.state.OwnerEpoch {
+		s.active = false
+		s.owner = mater.Owner{}
+	}
+	s.quarantine = DurabilityQuarantine{}
+	return nil
+}
+
+func (s *DurableStore) persistLocked(operation string, opIDs ...string) (durable.Outcome, error) {
+	if s.dir == "" {
+		return durable.OutcomeDurable, nil
 	}
 	raw, err := json.MarshalIndent(s.state, "", "  ")
 	if err != nil {
-		return fmt.Errorf("ada: encode durable store: %w", err)
+		return durable.OutcomeNotReplaced, fmt.Errorf("ada: encode durable store: %w: %w", durable.ErrNotReplaced, err)
 	}
 	raw = append(raw, '\n')
-	tmp := filepath.Join(s.dir, fmt.Sprintf("%s.tmp.%d", obligationStateFile, os.Getpid()))
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("ada: open temp state: %w", err)
-	}
-	if _, err := f.Write(raw); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return fmt.Errorf("ada: write temp state: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return fmt.Errorf("ada: sync temp state: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("ada: close temp state: %w", err)
-	}
 	final := filepath.Join(s.dir, obligationStateFile)
-	if err := os.Rename(tmp, final); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("ada: atomic rename state: %w", err)
+	res, err := s.replacer.ReplaceFile(final, raw, durable.Options{
+		TempPattern: fmt.Sprintf(".tmp-%s-*", obligationStateFile),
+		Perm:        0o600,
+	})
+	if err == nil {
+		return durable.OutcomeDurable, nil
 	}
-	if d, err := os.Open(s.dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+	if res.Outcome == durable.OutcomeNotReplaced || durable.IsNotReplaced(err) {
+		return durable.OutcomeNotReplaced, fmt.Errorf("ada: persist %s: %w", operation, err)
 	}
-	return nil
+	outcome := res.Outcome
+	if outcome == "" {
+		if classified, ok := durable.ClassifyError(err); ok {
+			outcome = classified
+		} else {
+			outcome = durable.OutcomeDurabilityUnknown
+		}
+	}
+	s.enterQuarantineLocked(operation, res.Phase, outcome, err, opIDs...)
+	return outcome, fmt.Errorf("ada: persist %s: %w", operation, err)
 }
 
 // Budget exposes the synchronized mater.BudgetLedger for inspection.
@@ -254,10 +376,15 @@ func (s *DurableStore) Fence() mater.Fence {
 func (s *DurableStore) SetTaskGeneration(gen uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkNotQuarantinedLocked(); err != nil {
+		return err
+	}
 	prev := s.state.TaskGeneration
 	s.state.TaskGeneration = gen
-	if err := s.persistLocked(); err != nil {
-		s.state.TaskGeneration = prev
+	if outcome, err := s.persistLocked("SetTaskGeneration"); err != nil {
+		if outcome == durable.OutcomeNotReplaced {
+			s.state.TaskGeneration = prev
+		}
 		return err
 	}
 	return nil
@@ -278,6 +405,9 @@ func (s *DurableStore) Intake(key mater.RequestKey, binding mater.RequestBinding
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkNotQuarantinedLocked(); err != nil {
+		return mater.ReplayConflict, IntakeRecord{}, err
+	}
 	if key.Scope != s.state.Scope {
 		return mater.ReplayConflict, IntakeRecord{}, ErrScopeMismatch
 	}
@@ -309,9 +439,11 @@ func (s *DurableStore) Intake(key mater.RequestKey, binding mater.RequestBinding
 	}
 	s.state.Requests[kd] = rec
 	s.state.IntakeOrder = append(s.state.IntakeOrder, kd)
-	if err := s.persistLocked(); err != nil {
-		delete(s.state.Requests, kd)
-		s.state.IntakeOrder = s.state.IntakeOrder[:len(s.state.IntakeOrder)-1]
+	if outcome, err := s.persistLocked("Intake"); err != nil {
+		if outcome == durable.OutcomeNotReplaced {
+			delete(s.state.Requests, kd)
+			s.state.IntakeOrder = s.state.IntakeOrder[:len(s.state.IntakeOrder)-1]
+		}
 		return mater.ReplayConflict, IntakeRecord{}, err
 	}
 	return mater.ReplayNew, rec, nil
@@ -321,6 +453,9 @@ func (s *DurableStore) Intake(key mater.RequestKey, binding mater.RequestBinding
 func (s *DurableStore) BeginOwnership(scope mater.Scope) (mater.Owner, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkNotQuarantinedLocked(); err != nil {
+		return mater.Owner{}, err
+	}
 	if scope != s.state.Scope {
 		return mater.Owner{}, ErrScopeMismatch
 	}
@@ -328,8 +463,10 @@ func (s *DurableStore) BeginOwnership(scope mater.Scope) (mater.Owner, error) {
 		return mater.Owner{}, ErrOwnerBusy
 	}
 	s.state.OwnerEpoch++
-	if err := s.persistLocked(); err != nil {
-		s.state.OwnerEpoch--
+	if outcome, err := s.persistLocked("BeginOwnership"); err != nil {
+		if outcome == durable.OutcomeNotReplaced {
+			s.state.OwnerEpoch--
+		}
 		return mater.Owner{}, err
 	}
 	s.active = true
@@ -338,16 +475,31 @@ func (s *DurableStore) BeginOwnership(scope mater.Scope) (mater.Owner, error) {
 }
 
 // EndOwnership checkpoints state and surrenders writer custody.
+// It checks ownership first; if the owner matches while the store is already
+// quarantined (or when its own persist hits OutcomeDurabilityUnknown), custody
+// is released in memory while still returning the durability error and keeping
+// quarantine enforced until ReconcileDurability succeeds. On pre-rename
+// OutcomeNotReplaced, active ownership is preserved for retry.
 func (s *DurableStore) EndOwnership(owner mater.Owner) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.active || s.owner != owner {
 		return ErrOwnerMismatch
 	}
-	if err := s.persistLocked(); err != nil {
+	if err := s.checkNotQuarantinedLocked(); err != nil {
+		s.active = false
+		s.owner = mater.Owner{}
+		return err
+	}
+	if outcome, err := s.persistLocked("EndOwnership"); err != nil {
+		if outcome != durable.OutcomeNotReplaced {
+			s.active = false
+			s.owner = mater.Owner{}
+		}
 		return err
 	}
 	s.active = false
+	s.owner = mater.Owner{}
 	return nil
 }
 
@@ -355,6 +507,9 @@ func (s *DurableStore) EndOwnership(owner mater.Owner) error {
 func (s *DurableStore) ReadPendingBatch(owner mater.Owner, maxItems int) ([]IntakeRecord, uint64, uint64, int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkNotQuarantinedLocked(); err != nil {
+		return nil, 0, 0, 0, err
+	}
 	if !s.active || s.owner != owner {
 		return nil, 0, 0, 0, ErrOwnerMismatch
 	}
@@ -374,6 +529,9 @@ func (s *DurableStore) ReadPendingBatch(owner mater.Owner, maxItems int) ([]Inta
 func (s *DurableStore) CommitDecisionAndSlots(guard mater.Guard, taskGen uint64, proposal DecisionProposal) (mater.Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkNotQuarantinedLocked(); err != nil {
+		return mater.Result{}, err
+	}
 	if !s.active {
 		return mater.Result{Status: mater.Stale}, nil
 	}
@@ -446,14 +604,16 @@ func (s *DurableStore) CommitDecisionAndSlots(guard mater.Guard, taskGen uint64,
 	}
 	s.state.Revision++
 
-	if err := s.persistLocked(); err != nil {
-		delete(s.state.Decisions, decID)
-		for _, opID := range opIDs {
-			delete(s.state.Outbox, opID)
+	if outcome, err := s.persistLocked("CommitDecisionAndSlots", opIDs...); err != nil {
+		if outcome == durable.OutcomeNotReplaced {
+			delete(s.state.Decisions, decID)
+			for _, opID := range opIDs {
+				delete(s.state.Outbox, opID)
+			}
+			s.state.OutboxOrder = s.state.OutboxOrder[:prevOutboxLen]
+			s.state.Cursor = prevCursor
+			s.state.Revision = prevRev
 		}
-		s.state.OutboxOrder = s.state.OutboxOrder[:prevOutboxLen]
-		s.state.Cursor = prevCursor
-		s.state.Revision = prevRev
 		return mater.Result{}, err
 	}
 	return mater.Result{
@@ -467,6 +627,9 @@ func (s *DurableStore) CommitDecisionAndSlots(guard mater.Guard, taskGen uint64,
 func (s *DurableStore) MarkSlotSending(opID string, expectedFence mater.Fence) (OutboxSlot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkNotQuarantinedLocked(); err != nil {
+		return OutboxSlot{}, err
+	}
 	actualFence := mater.Fence{
 		OwnerEpoch:     s.state.OwnerEpoch,
 		Revision:       s.state.Revision,
@@ -491,10 +654,12 @@ func (s *DurableStore) MarkSlotSending(opID string, expectedFence mater.Fence) (
 	slot.Attempts++
 	s.state.Outbox[opID] = slot
 	s.state.Budget = s.budget.Snapshot()
-	if err := s.persistLocked(); err != nil {
-		_ = s.budget.Restore(prevSnap)
-		s.state.Budget = prevSnap
-		s.state.Outbox[opID] = prev
+	if outcome, err := s.persistLocked("MarkSlotSending", opID); err != nil {
+		if outcome == durable.OutcomeNotReplaced {
+			_ = s.budget.Restore(prevSnap)
+			s.state.Budget = prevSnap
+			s.state.Outbox[opID] = prev
+		}
 		return OutboxSlot{}, err
 	}
 	return slot, nil
@@ -505,6 +670,9 @@ func (s *DurableStore) MarkSlotSending(opID string, expectedFence mater.Fence) (
 func (s *DurableStore) IncrementSendingAttempt(opID string, expectedFence mater.Fence) (OutboxSlot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkNotQuarantinedLocked(); err != nil {
+		return OutboxSlot{}, err
+	}
 	actualFence := mater.Fence{
 		OwnerEpoch:     s.state.OwnerEpoch,
 		Revision:       s.state.Revision,
@@ -524,8 +692,10 @@ func (s *DurableStore) IncrementSendingAttempt(opID string, expectedFence mater.
 	slot.Attempts++
 	slot.LastDisposition = effect.RetrySame
 	s.state.Outbox[opID] = slot
-	if err := s.persistLocked(); err != nil {
-		s.state.Outbox[opID] = prev
+	if outcome, err := s.persistLocked("IncrementSendingAttempt", opID); err != nil {
+		if outcome == durable.OutcomeNotReplaced {
+			s.state.Outbox[opID] = prev
+		}
 		return OutboxSlot{}, err
 	}
 	return slot, nil
@@ -533,13 +703,17 @@ func (s *DurableStore) IncrementSendingAttempt(opID string, expectedFence mater.
 
 // SettleSlot finalizes an open SlotSending operation (Applied or Rejected),
 // settles actualCost in BudgetLedger, and persists atomically (rolling back
-// both state and BudgetLedger via Restore if persistence fails).
+// both state and BudgetLedger ONLY on pre-rename persistence failure; post-rename
+// durability-unknown leaves visible state intact and quarantines opID).
 func (s *DurableStore) SettleSlot(opID string, status SlotStatus, actualCost int64, receiptRef string, disp effect.Disposition) (OutboxSlot, error) {
 	if status != SlotApplied && status != SlotRejected {
 		return OutboxSlot{}, fmt.Errorf("%w: cannot settle to %s", ErrInvalidSlotState, status)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkNotQuarantinedLocked(); err != nil {
+		return OutboxSlot{}, err
+	}
 	slot, ok := s.state.Outbox[opID]
 	if !ok {
 		return OutboxSlot{}, ErrSlotNotFound
@@ -558,10 +732,12 @@ func (s *DurableStore) SettleSlot(opID string, status SlotStatus, actualCost int
 	slot.LastDisposition = disp
 	s.state.Outbox[opID] = slot
 	s.state.Budget = s.budget.Snapshot()
-	if err := s.persistLocked(); err != nil {
-		s.state.Outbox[opID] = prevSlot
-		_ = s.budget.Restore(prevSnap)
-		s.state.Budget = prevSnap
+	if outcome, err := s.persistLocked("SettleSlot", opID); err != nil {
+		if outcome == durable.OutcomeNotReplaced {
+			s.state.Outbox[opID] = prevSlot
+			_ = s.budget.Restore(prevSnap)
+			s.state.Budget = prevSnap
+		}
 		return OutboxSlot{}, err
 	}
 	return slot, nil
@@ -570,10 +746,14 @@ func (s *DurableStore) SettleSlot(opID string, status SlotStatus, actualCost int
 // HoldSlot marks an open SlotSending operation as SlotHeld. When releaseUnused
 // is true (only valid for ProvenAbsent with closed gate), it releases the held
 // reservation back to Available; otherwise it preserves the hold conservatively.
-// Rolls back both state and BudgetLedger via Restore if persistence fails.
+// Rolls back state and BudgetLedger ONLY on pre-rename persistence failure;
+// post-rename durability-unknown leaves visible state intact and quarantines opID.
 func (s *DurableStore) HoldSlot(opID string, releaseUnused bool, disp effect.Disposition) (OutboxSlot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkNotQuarantinedLocked(); err != nil {
+		return OutboxSlot{}, err
+	}
 	slot, ok := s.state.Outbox[opID]
 	if !ok {
 		return OutboxSlot{}, ErrSlotNotFound
@@ -591,10 +771,12 @@ func (s *DurableStore) HoldSlot(opID string, releaseUnused bool, disp effect.Dis
 	slot.LastDisposition = disp
 	s.state.Outbox[opID] = slot
 	s.state.Budget = s.budget.Snapshot()
-	if err := s.persistLocked(); err != nil {
-		s.state.Outbox[opID] = prevSlot
-		_ = s.budget.Restore(prevSnap)
-		s.state.Budget = prevSnap
+	if outcome, err := s.persistLocked("HoldSlot", opID); err != nil {
+		if outcome == durable.OutcomeNotReplaced {
+			s.state.Outbox[opID] = prevSlot
+			_ = s.budget.Restore(prevSnap)
+			s.state.Budget = prevSnap
+		}
 		return OutboxSlot{}, err
 	}
 	return slot, nil
@@ -605,6 +787,9 @@ func (s *DurableStore) HoldSlot(opID string, releaseUnused bool, disp effect.Dis
 func (s *DurableStore) ObserveSlot(opID string) (OutboxSlot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkNotQuarantinedLocked(); err != nil {
+		return OutboxSlot{}, err
+	}
 	slot, ok := s.state.Outbox[opID]
 	if !ok {
 		return OutboxSlot{}, ErrSlotNotFound
@@ -612,8 +797,10 @@ func (s *DurableStore) ObserveSlot(opID string) (OutboxSlot, error) {
 	prevSlot := slot
 	slot.LastDisposition = effect.Observe
 	s.state.Outbox[opID] = slot
-	if err := s.persistLocked(); err != nil {
-		s.state.Outbox[opID] = prevSlot
+	if outcome, err := s.persistLocked("ObserveSlot", opID); err != nil {
+		if outcome == durable.OutcomeNotReplaced {
+			s.state.Outbox[opID] = prevSlot
+		}
 		return OutboxSlot{}, err
 	}
 	return slot, nil
@@ -624,13 +811,23 @@ func (s *DurableStore) ObserveSlot(opID string) (OutboxSlot, error) {
 func (s *DurableStore) StageCheckpointBridge(intentID, nextHead string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkNotQuarantinedLocked(); err != nil {
+		return err
+	}
+	prevBridge := cloneCheckpointExt(s.state.PendingBridge)
 	ext := mater.CheckpointExtension{
 		IntentID:     intentID,
 		ExpectedHead: s.state.CheckpointHead,
 		NextHead:     nextHead,
 	}
 	s.state.PendingBridge = &ext
-	return s.persistLocked()
+	if outcome, err := s.persistLocked("StageCheckpointBridge"); err != nil {
+		if outcome == durable.OutcomeNotReplaced {
+			s.state.PendingBridge = prevBridge
+		}
+		return err
+	}
+	return nil
 }
 
 // RepairCheckpoint verifies an interrupted bridge extension with
@@ -638,6 +835,9 @@ func (s *DurableStore) StageCheckpointBridge(intentID, nextHead string) error {
 func (s *DurableStore) RepairCheckpoint(actualHead, observedIntentID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkNotQuarantinedLocked(); err != nil {
+		return err
+	}
 	if s.state.PendingBridge == nil {
 		return ErrNoPendingBridge
 	}
@@ -647,9 +847,18 @@ func (s *DurableStore) RepairCheckpoint(actualHead, observedIntentID string) err
 	if err := mater.VerifyCheckpointRepair(ext); err != nil {
 		return err
 	}
+	prevHead := s.state.CheckpointHead
+	prevBridge := cloneCheckpointExt(s.state.PendingBridge)
 	s.state.CheckpointHead = ext.NextHead
 	s.state.PendingBridge = nil
-	return s.persistLocked()
+	if outcome, err := s.persistLocked("RepairCheckpoint"); err != nil {
+		if outcome == durable.OutcomeNotReplaced {
+			s.state.CheckpointHead = prevHead
+			s.state.PendingBridge = prevBridge
+		}
+		return err
+	}
+	return nil
 }
 
 // CheckpointHead returns the currently persisted checkpoint head.
