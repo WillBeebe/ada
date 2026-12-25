@@ -1,0 +1,24 @@
+{
+  "campaign": "ada07-offline",
+  "nodes": [
+    {"id":"F1", "fallback":"offline-contract"},
+    {"id":"F2", "fallback":"offline-contract"},
+    {"id":"07-offline", "after":["F1","F2"]},
+    {"id":"A1", "after":["07-offline"]},
+    {"id":"B1", "after":["07-offline"]},
+    {"id":"C1", "after":["07-offline"]},
+    {"id":"D1", "after":["07-offline"]},
+    {"id":"E1", "after":["07-offline"]},
+    {"id":"A2", "after":["A1"]},
+    {"id":"B2", "after":["B1"]},
+    {"id":"C2", "after":["C1"]},
+    {"id":"D2", "after":["D1"]},
+    {"id":"E2", "after":["E1"]},
+    {"id":"B3", "after":["B2","A2"]},
+    {"id":"C3", "after":["C2","B2"]},
+    {"id":"D3", "after":["D2","B2"]},
+    {"id":"E3", "after":["E2","D2"]},
+    {"id":"C4", "after":["C3","D3"]},
+    {"id":"D4", "after":["D3","C3"]}
+  ]
+}

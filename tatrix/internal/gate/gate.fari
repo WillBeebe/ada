@@ -1,0 +1,303 @@
+fari 5
+export application gate
+
+profile name "tatrix_gate" max_loop_steps 1024 max_alloc_bytes 32768 max_call_depth 16
+
+export choice OriginKind
+  OriginUnknown
+  OriginUser
+  OriginTatrix
+end
+
+export choice TargetKind
+  TargetUnknown
+  TargetOffline
+  TargetCanary
+  TargetProduction
+  TargetRollback
+end
+
+export choice EdgeMode
+  EdgeRequiresWin
+  EdgeInterfaceOnly
+end
+
+export record StandingAuthInput
+  origin: Utf8<0, 32>
+  creator: Utf8<0, 64>
+  policy_rev: UInt32
+  inherited: Bool
+  target: Utf8<0, 32>
+  allow_offline: Bool
+  allow_canary: Bool
+  allow_production: Bool
+  allow_rollback: Bool
+  spend_used_millicents: UInt64
+  spend_delta_millicents: UInt64
+  spend_ceiling_millicents: UInt64
+  parent_spend_ceiling_millicents: UInt64
+  active_concurrency: UInt32
+  requested_slots: UInt32
+  concurrency_ceiling: UInt32
+  parent_concurrency_ceiling: UInt32
+  data_permitted: Bool
+  has_rollback: Bool
+  quarantined: Bool
+end
+
+export record AuthDecision
+  allowed: Bool
+  code: UInt8
+  reason: Utf8<0, 64>
+end
+
+export record DelegationGuardInput
+  expected_evaluator_digest: Utf8<0, 128>
+  observed_evaluator_digest: Utf8<0, 128>
+  expected_eligibility_digest: Utf8<0, 128>
+  observed_eligibility_digest: Utf8<0, 128>
+  expected_data_rights_digest: Utf8<0, 128>
+  observed_data_rights_digest: Utf8<0, 128>
+  expected_budget_ceiling: UInt64
+  observed_budget_ceiling: UInt64
+  isolated_diff_verified: Bool
+  work_area_contained: Bool
+  redaction_ok: Bool
+  inspected_patch_digest: Utf8<0, 128>
+  final_patch_digest: Utf8<0, 128>
+  build_patch_digest: Utf8<0, 128>
+  race_patch_digest: Utf8<0, 128>
+  parity_patch_digest: Utf8<0, 128>
+  regression_patch_digest: Utf8<0, 128>
+  compat_patch_digest: Utf8<0, 128>
+  acceptance_patch_digest: Utf8<0, 128>
+  build_ok: Bool
+  race_ok: Bool
+  policy_parity_ok: Bool
+  regression_ok: Bool
+  compatibility_ok: Bool
+  expected_feature_switch: Utf8<0, 128>
+  observed_feature_switch: Utf8<0, 128>
+  default_off: Bool
+  has_rollback: Bool
+  required_acceptance_count: UInt32
+  passed_acceptance_count: UInt32
+  all_required_tests_passed: Bool
+end
+
+# All edges for a node are ready when expected count is satisfied and node has not started.
+export pure fn ready(expected: UInt32, satisfied: UInt32, started: Bool) -> Bool
+  expected == satisfied && !started
+end
+
+# 0 = blocked, 1 = selected, 2 = explicitly tested fallback.
+export pure fn resolve(advanced: Bool, selected: Bool, fallback_allowed: Bool, fallback_verified: Bool) -> UInt8
+  if advanced && selected then
+    1u8
+  else
+    if !advanced && fallback_allowed && fallback_verified then 2u8 else 0u8 end
+  end
+end
+
+# Edge readiness:
+#   0 = blocked
+#   1 = ready via primary win (requires_win satisfied)
+#   2 = ready via interface baseline (interface_only satisfied)
+#   3 = ready via verified substitute fallback
+export pure fn edge_ready_status(
+  mode: EdgeMode,
+  parent_done: Bool,
+  parent_interface_ok: Bool,
+  parent_won: Bool,
+  observed_tier: UInt8,
+  required_tier: UInt8,
+  substitute_allowed: Bool,
+  substitute_verified: Bool
+) -> UInt8
+  if !parent_done then
+    return 0u8
+  end
+  match mode
+    EdgeInterfaceOnly -> if parent_interface_ok then 2u8 else 0u8 end
+    EdgeRequiresWin -> if parent_won && observed_tier >= required_tier then 1u8 else if substitute_allowed && substitute_verified then 3u8 else 0u8 end end
+  end
+end
+
+export pure fn parse_origin(origin: Utf8<0, 32>) -> OriginKind
+  if str_eq(origin, "user") then
+    OriginUser
+  else
+    if str_eq(origin, "tatrix") then OriginTatrix else OriginUnknown end
+  end
+end
+
+export pure fn parse_target(target: Utf8<0, 32>) -> TargetKind
+  if str_eq(target, "offline") then
+    TargetOffline
+  else
+    if str_eq(target, "canary") then
+      TargetCanary
+    else
+      if str_eq(target, "production") then
+        TargetProduction
+      else
+        if str_eq(target, "rollback") then TargetRollback else TargetUnknown end
+      end
+    end
+  end
+end
+
+export pure fn target_permitted(inp: StandingAuthInput) -> Bool
+  match parse_target(inp.target)
+    TargetOffline -> inp.allow_offline
+    TargetCanary -> inp.allow_canary
+    TargetProduction -> inp.allow_production
+    TargetRollback -> inp.allow_rollback
+    TargetUnknown -> false
+  end
+end
+
+# Normalize and check retired treatments (A3: threshold retest / fixed 560ms endpoint;
+# E4: learning off / disabled per-turn learning) and canonical/lineage quarantine flags.
+# Inputs canonical_id, treatment_key, and retired_parent_id are lowercase/trimmed by the host;
+# Fari enforces direct ID, lineage, and alias regex checks so retired treatments cannot be reopened by rename.
+export pure fn is_quarantined_treatment(
+  canonical_id: Utf8<0, 64>,
+  treatment_key: Utf8<0, 128>,
+  retired_parent_id: Utf8<0, 64>,
+  already_quarantined: Bool
+) -> Bool
+  if already_quarantined then
+    return true
+  end
+  let id_a3: Bool = str_eq(canonical_id, "a3") || str_eq(canonical_id, "A3")
+  let id_e4: Bool = str_eq(canonical_id, "e4") || str_eq(canonical_id, "E4")
+  let p_a3: Bool = str_eq(retired_parent_id, "a3") || str_eq(retired_parent_id, "A3")
+  let p_e4: Bool = str_eq(retired_parent_id, "e4") || str_eq(retired_parent_id, "E4")
+  let alias_a3: Bool = regex_match(".*(^|[^a-z0-9])a3([^a-z0-9]|$).*|.*(threshold.?retest|fixed.?560.?ms|560.?ms.?endpoint).*", treatment_key, max_input_bytes: 128, max_steps: 256)
+  let alias_e4: Bool = regex_match(".*(^|[^a-z0-9])e4([^a-z0-9]|$).*|.*(learning.?off|disable.?learning|no.?learning).*", treatment_key, max_input_bytes: 128, max_steps: 256)
+  id_a3 || id_e4 || p_a3 || p_e4 || alias_a3 || alias_e4
+end
+
+# Evaluates standing authorization for user-initiated or tatrix-evolved runs.
+# Denied reason codes:
+#   0 = allowed
+#   1 = origin_denied
+#   2 = missing_audit_metadata
+#   3 = treatment_quarantined
+#   4 = rollback_required
+#   5 = data_permission_denied
+#   6 = target_denied
+#   7 = ceiling_escalation_denied
+#   8 = spend_ceiling_exceeded
+#   9 = concurrency_ceiling_exceeded
+export pure fn authorize_standing(inp: StandingAuthInput) -> AuthDecision
+  let valid_origin: Bool = match parse_origin(inp.origin)
+    OriginUser -> true
+    OriginTatrix -> true
+    OriginUnknown -> false
+  end
+  if !valid_origin then
+    return AuthDecision { allowed: false, code: 1u8, reason: "origin_denied" }
+  end
+  if str_byte_len(inp.creator) == 0u64 || inp.policy_rev == 0u32 then
+    return AuthDecision { allowed: false, code: 2u8, reason: "missing_audit_metadata" }
+  end
+  if inp.quarantined then
+    return AuthDecision { allowed: false, code: 3u8, reason: "treatment_quarantined" }
+  end
+  if !inp.has_rollback then
+    return AuthDecision { allowed: false, code: 4u8, reason: "rollback_required" }
+  end
+  if !inp.data_permitted then
+    return AuthDecision { allowed: false, code: 5u8, reason: "data_permission_denied" }
+  end
+  if !target_permitted(inp) then
+    return AuthDecision { allowed: false, code: 6u8, reason: "target_denied" }
+  end
+  let escalated_spend: Bool = inp.inherited && inp.spend_ceiling_millicents > inp.parent_spend_ceiling_millicents
+  let escalated_conc: Bool = inp.inherited && inp.concurrency_ceiling > inp.parent_concurrency_ceiling
+  if escalated_spend || escalated_conc then
+    return AuthDecision { allowed: false, code: 7u8, reason: "ceiling_escalation_denied" }
+  end
+  if inp.spend_used_millicents > inp.spend_ceiling_millicents then
+    return AuthDecision { allowed: false, code: 8u8, reason: "spend_ceiling_exceeded" }
+  end
+  if inp.spend_delta_millicents > (inp.spend_ceiling_millicents - inp.spend_used_millicents) then
+    return AuthDecision { allowed: false, code: 8u8, reason: "spend_ceiling_exceeded" }
+  end
+  if inp.active_concurrency > inp.concurrency_ceiling then
+    return AuthDecision { allowed: false, code: 9u8, reason: "concurrency_ceiling_exceeded" }
+  end
+  if inp.requested_slots > (inp.concurrency_ceiling - inp.active_concurrency) then
+    return AuthDecision { allowed: false, code: 9u8, reason: "concurrency_ceiling_exceeded" }
+  end
+  AuthDecision { allowed: true, code: 0u8, reason: "authorized" }
+end
+
+# Independent coding-agent delegation gate: verifies non-empty frozen contract digests
+# and budget equality, isolated diff verification, work-area containment, redaction,
+# identical patch byte digests across all mandatory checks + final pre-pin check,
+# default-off switch + rollback, and full required acceptance test coverage.
+# Denied reason codes:
+#   0 = delegation_admitted
+#   1 = isolated_diff_missing
+#   2 = contract_metadata_missing
+#   3 = contract_altered
+#   4 = work_area_violation
+#   5 = redaction_failed
+#   6 = patch_digest_mismatch
+#   7 = required_checks_failed
+#   8 = release_guard_failed
+#   9 = acceptance_tests_incomplete
+export pure fn evaluate_delegation(inp: DelegationGuardInput) -> AuthDecision
+  if !inp.isolated_diff_verified || str_byte_len(inp.inspected_patch_digest) == 0u64 then
+    return AuthDecision { allowed: false, code: 1u8, reason: "isolated_diff_missing" }
+  end
+  let missing_eval: Bool = str_byte_len(inp.expected_evaluator_digest) == 0u64 || str_byte_len(inp.observed_evaluator_digest) == 0u64
+  let missing_elig: Bool = str_byte_len(inp.expected_eligibility_digest) == 0u64 || str_byte_len(inp.observed_eligibility_digest) == 0u64
+  let missing_rights: Bool = str_byte_len(inp.expected_data_rights_digest) == 0u64 || str_byte_len(inp.observed_data_rights_digest) == 0u64
+  let missing_budget: Bool = inp.expected_budget_ceiling == 0u64 || inp.observed_budget_ceiling == 0u64
+  if missing_eval || missing_elig || missing_rights || missing_budget then
+    return AuthDecision { allowed: false, code: 2u8, reason: "contract_metadata_missing" }
+  end
+  let eval_ok: Bool = str_eq(inp.observed_evaluator_digest, inp.expected_evaluator_digest)
+  let elig_ok: Bool = str_eq(inp.observed_eligibility_digest, inp.expected_eligibility_digest)
+  let rights_ok: Bool = str_eq(inp.observed_data_rights_digest, inp.expected_data_rights_digest)
+  let budget_ok: Bool = inp.observed_budget_ceiling == inp.expected_budget_ceiling
+  if !(eval_ok && elig_ok && rights_ok && budget_ok) then
+    return AuthDecision { allowed: false, code: 3u8, reason: "contract_altered" }
+  end
+  if !inp.work_area_contained then
+    return AuthDecision { allowed: false, code: 4u8, reason: "work_area_violation" }
+  end
+  if !inp.redaction_ok then
+    return AuthDecision { allowed: false, code: 5u8, reason: "redaction_failed" }
+  end
+  let same_final: Bool = str_eq(inp.final_patch_digest, inp.inspected_patch_digest)
+  let same_build: Bool = str_eq(inp.build_patch_digest, inp.inspected_patch_digest)
+  let same_race: Bool = str_eq(inp.race_patch_digest, inp.inspected_patch_digest)
+  let same_parity: Bool = str_eq(inp.parity_patch_digest, inp.inspected_patch_digest)
+  let same_regress: Bool = str_eq(inp.regression_patch_digest, inp.inspected_patch_digest)
+  let same_compat: Bool = str_eq(inp.compat_patch_digest, inp.inspected_patch_digest)
+  let same_accept: Bool = str_eq(inp.acceptance_patch_digest, inp.inspected_patch_digest)
+  if !(same_final && same_build && same_race && same_parity && same_regress && same_compat && same_accept) then
+    return AuthDecision { allowed: false, code: 6u8, reason: "patch_digest_mismatch" }
+  end
+  if !(inp.build_ok && inp.race_ok && inp.policy_parity_ok && inp.regression_ok && inp.compatibility_ok) then
+    return AuthDecision { allowed: false, code: 7u8, reason: "required_checks_failed" }
+  end
+  let switch_ok: Bool = str_byte_len(inp.expected_feature_switch) > 0u64 && str_eq(inp.observed_feature_switch, inp.expected_feature_switch)
+  if !(switch_ok && inp.default_off && inp.has_rollback) then
+    return AuthDecision { allowed: false, code: 8u8, reason: "release_guard_failed" }
+  end
+  if inp.required_acceptance_count == 0u32 || inp.passed_acceptance_count < inp.required_acceptance_count || !inp.all_required_tests_passed then
+    return AuthDecision { allowed: false, code: 9u8, reason: "acceptance_tests_incomplete" }
+  end
+  AuthDecision { allowed: true, code: 0u8, reason: "delegation_admitted" }
+end
+
+export pure fn admit_delegation(inp: DelegationGuardInput) -> Bool
+  let dec: AuthDecision = evaluate_delegation(inp)
+  dec.allowed
+end

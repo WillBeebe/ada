@@ -1,7 +1,7 @@
 // Command ada runs Catena's Mater host across projection (release reading +
 // pinned Memoria watcher), rebuildable local memory, durable obligation,
-// in-process conformance, and live local Eventum/Nectere adapter verification
-// modes.
+// in-process conformance, live local Eventum/Nectere adapter verification,
+// and Ada Tatrix autonomous experiment supervision modes.
 package main
 
 import (
@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"time"
 
@@ -28,14 +29,31 @@ const (
 )
 
 func main() {
-	mode := flag.String("mode", "demo", "run mode: demo|wake|watch|conformance|eventum|nectere|adapters")
+	mode := flag.String("mode", "demo", "run mode: demo|wake|watch|conformance|eventum|nectere|adapters|tatrix")
+	timeout := flag.Duration("timeout", 10*time.Minute, "Tatrix campaign deadline (0 disables deadline for watch-jobs)")
 	receipt := flag.Bool("receipt", true, "include the synthetic acceptance receipt")
-	stateDir := flag.String("state-dir", "", "optional directory for durable local FileStore, SQLite, and Obligation persistence")
+	var tatrixOpts tatrixCLIOptions
+	bindTatrixFlags(flag.CommandLine, &tatrixOpts)
 	flag.Parse()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	err := run(ctx, *mode, *receipt, *stateDir)
-	cancel()
+	if *mode != "tatrix" {
+		*timeout = 30 * time.Second
+	}
+	baseCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stopSig()
+	ctx := baseCtx
+	var cancel context.CancelFunc
+	if *timeout > 0 {
+		ctx, cancel = context.WithTimeout(baseCtx, *timeout)
+		defer cancel()
+	}
+
+	var err error
+	if *mode == "tatrix" {
+		err = runTatrixArgs(ctx, os.Stdout, tatrixOpts, flag.Args())
+	} else {
+		err = run(ctx, *mode, *receipt, tatrixOpts.StateDir)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -81,7 +99,7 @@ func runTo(ctx context.Context, out io.Writer, mode string, receipt bool, stateD
 	case "adapters":
 		return runAdapters(ctx, out, stateDir)
 	default:
-		return fmt.Errorf("ada: unknown -mode %q (want demo|wake|watch|conformance|eventum|nectere|adapters)", mode)
+		return fmt.Errorf("ada: unknown -mode %q (want demo|wake|watch|conformance|eventum|nectere|adapters|tatrix)", mode)
 	}
 }
 
