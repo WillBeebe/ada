@@ -1215,9 +1215,6 @@ func buildReportWithRunning(
 
 		for _, spec := range specs {
 			parentEntry := entryMap[spec.From]
-			if _, ok := usable[spec.From]; ok {
-				continue
-			}
 			_, ready, _, _ := CheckEdgeReady(spec, parentEntry, spec.RequiredWinTier == 0 || spec.SubstituteFallback != "")
 			if !ready {
 				e.Missing = append(e.Missing, spec.From)

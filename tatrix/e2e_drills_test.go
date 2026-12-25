@@ -1441,12 +1441,8 @@ func TestE2EDrill_GraphAdditionIsolationDelegationReadinessAndFallback(t *testin
 		requireEntry bool
 	}{
 		{node: "child_missing_proof", parent: "blocked_no_iface", requireEntry: true},
-		// Note: ada/tatrix/engine.go:1218-1220 currently skips CheckEdgeReady in buildReportWithRunning
-		// when usable[spec.From] is populated (interface_ok or lower WinTier), so Entry.Missing and
-		// Why.Summary may omit spec.From even though the scheduler (engine.go:720) and Why.EdgeChecks
-		// (operations.go:195) enforce and report the block accurately.
-		{node: "child_proof_blocked", parent: "mid_inconc", requireEntry: false},
-		{node: "child_tier_blocked", parent: "low_tier", requireEntry: false},
+		{node: "child_proof_blocked", parent: "mid_inconc", requireEntry: true},
+		{node: "child_tier_blocked", parent: "low_tier", requireEntry: true},
 	} {
 		if executed[tc.node] {
 			t.Fatalf("blocked proof-dependent node %q launched unexpectedly", tc.node)
