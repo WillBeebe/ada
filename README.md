@@ -38,7 +38,7 @@ make -C ada verify
 
 Pass `-state-dir /tmp/ada-state` to persist `mater/memory.FileStore` generations, `DurableStore` obligation state, and live adapter SQLite WAL databases atomically on disk across restarts.
 
-[go.mod](go.mod) pins published Catena modules (`ada-conversation v0.2.0`, `eventum v0.5.0`, `mater v0.4.0`, `memoria/mater v0.3.0`, `nectere/v2 v2.7.0`, `pgwire v0.1.1`, `nexum/v3 v3.11.0`) with zero local replacements. Neither `mater` nor `memoria` imports Ada, and `mater` stays zero-dependency stdlib Go.
+[go.mod](go.mod) pins published Catena modules (`ada-conversation v0.2.0`, `eventum v0.5.0`, `mater v0.4.0`, `memoria/mater v0.3.0`, `nectere/v2 v2.7.0`, `pgwire v0.1.1`, `nexum/v3 v3.11.0`) with zero local replacements. Neither `mater` nor `memoria` imports Ada, and `mater v0.4.0` requires only `github.com/WillBeebe/pgwire v0.1.1`.
 
 ## Architecture
 
