@@ -1,0 +1,587 @@
+fari 5
+export application readingpolicy
+
+profile name "sui_reading_policy" max_loop_steps 4096 max_alloc_bytes 65536 max_call_depth 16
+
+export choice ProfileKind
+  ProfileUnknown
+  ProfileIdentity
+  ProfileWake
+  ProfileTask
+  ProfileRelationship
+  ProfileReflection
+  ProfileInvestigation
+end
+
+export record ProfileDecision
+  allowed: Bool
+  expands_all_tasks: Bool
+  allows_claim_filter: Bool
+  initial_token_target: UInt32
+  task_scope: Utf8<0, 32>
+  diagnostic: Utf8<0, 32>
+  reason: Utf8<0, 64>
+end
+
+export record ItemOrderDecision
+  included: Bool
+  mandatory: Bool
+  order_bucket: UInt8
+  priority: UInt32
+end
+
+export record BudgetInput
+  is_mandatory: Bool
+  serialized_bytes: UInt64
+  max_bytes: UInt64
+  item_count: UInt64
+  max_items: UInt64
+  token_count: UInt64
+  max_tokens: UInt64
+  enforce_tokens: Bool
+  ref_count: UInt64
+  max_references: UInt64
+  enforce_references: Bool
+end
+
+export record BudgetDecision
+  admit: Bool
+  reject_reading: Bool
+  truncated_optional: Bool
+  diagnostic: Utf8<0, 32>
+  reason: Utf8<0, 64>
+end
+
+export record CachePolicyInput
+  has_invalidation_source: Bool
+  cache_requested: Bool
+  revoked: Bool
+  revocation_uncertain: Bool
+  quarantined: Bool
+  epoch_matches: Bool
+  watermark_matches: Bool
+  expired: Bool
+end
+
+export record CachePolicyDecision
+  allow_cache: Bool
+  allow_hit: Bool
+  clear_cache: Bool
+  reason: Utf8<0, 64>
+end
+
+export record AdmissionInput
+  binding_valid: Bool
+  audience_matches: Bool
+  profile_matches: Bool
+  generation_matches: Bool
+  memory_pin_matches: Bool
+  policy_matches: Bool
+  disclosure_matches: Bool
+  config_matches: Bool
+  host_rev_matches: Bool
+  ledger_checkpoint_matches: Bool
+  ledger_isolated: Bool
+  epoch_matches: Bool
+  watermark_known: Bool
+  watermark_matches: Bool
+  revocation_uncertain: Bool
+  revoked: Bool
+  quarantined: Bool
+  expired: Bool
+  envelope_valid: Bool
+  chunk_index: UInt64
+  mandatory_complete_in_chunk: Bool
+end
+
+export record AdmissionDecision
+  admit: Bool
+  rebuild_required: Bool
+  clear_cache: Bool
+  collapse_not_visible: Bool
+  diagnostic: Utf8<0, 32>
+  reason: Utf8<0, 64>
+end
+
+export record ReceiptCheckInput
+  has_delivery: Bool
+  delivery_kind_ok: Bool
+  delivery_matches_target: Bool
+  delivery_scope_ok: Bool
+  has_review: Bool
+  review_kind_ok: Bool
+  review_matches_target: Bool
+  review_scope_ok: Bool
+  same_ref: Bool
+end
+
+export record ReceiptCheckDecision
+  valid: Bool
+  collapse_not_visible: Bool
+  delivery_status: Utf8<0, 16>
+  review_status: Utf8<0, 16>
+  diagnostic: Utf8<0, 32>
+  reason: Utf8<0, 64>
+end
+
+pure fn parse_profile(name: Utf8<0, 32>) -> ProfileKind
+  if str_eq(name, "identity") then
+    return ProfileIdentity
+  end
+  if str_eq(name, "wake") then
+    return ProfileWake
+  end
+  if str_eq(name, "task") then
+    return ProfileTask
+  end
+  if str_eq(name, "relationship") then
+    return ProfileRelationship
+  end
+  if str_eq(name, "reflection") then
+    return ProfileReflection
+  end
+  if str_eq(name, "investigation") then
+    return ProfileInvestigation
+  end
+  ProfileUnknown
+end
+
+export pure fn evaluate_profile(prof: Utf8<0, 32>, has_task: Bool) -> ProfileDecision
+  let kind: ProfileKind = parse_profile(prof)
+  let scope_label: Utf8<0, 32> = if has_task then "exact_task" else "exact_taskless" end
+  match kind
+    ProfileIdentity -> ProfileDecision {
+      allowed: true,
+      expands_all_tasks: false,
+      allows_claim_filter: false,
+      initial_token_target: 500u32,
+      task_scope: scope_label,
+      diagnostic: "",
+      reason: "ok",
+    }
+    ProfileWake -> ProfileDecision {
+      allowed: true,
+      expands_all_tasks: false,
+      allows_claim_filter: false,
+      initial_token_target: 1500u32,
+      task_scope: scope_label,
+      diagnostic: "",
+      reason: "ok",
+    }
+    ProfileTask -> if has_task then
+      ProfileDecision {
+        allowed: true,
+        expands_all_tasks: false,
+        allows_claim_filter: false,
+        initial_token_target: 2000u32,
+        task_scope: "exact_task",
+        diagnostic: "",
+        reason: "ok",
+      }
+    else
+      ProfileDecision {
+        allowed: false,
+        expands_all_tasks: false,
+        allows_claim_filter: false,
+        initial_token_target: 2000u32,
+        task_scope: "exact_task",
+        diagnostic: "unavailable",
+        reason: "task profile requires non-empty task",
+      }
+    end
+    ProfileRelationship -> ProfileDecision {
+      allowed: true,
+      expands_all_tasks: false,
+      allows_claim_filter: false,
+      initial_token_target: 1000u32,
+      task_scope: scope_label,
+      diagnostic: "",
+      reason: "ok",
+    }
+    ProfileReflection -> ProfileDecision {
+      allowed: true,
+      expands_all_tasks: false,
+      allows_claim_filter: false,
+      initial_token_target: 0u32,
+      task_scope: scope_label,
+      diagnostic: "",
+      reason: "ok",
+    }
+    ProfileInvestigation -> ProfileDecision {
+      allowed: true,
+      expands_all_tasks: false,
+      allows_claim_filter: true,
+      initial_token_target: 0u32,
+      task_scope: scope_label,
+      diagnostic: "",
+      reason: "ok",
+    }
+    ProfileUnknown -> ProfileDecision {
+      allowed: false,
+      expands_all_tasks: false,
+      allows_claim_filter: false,
+      initial_token_target: 0u32,
+      task_scope: "invalid",
+      diagnostic: "incompatible",
+      reason: "unknown reading profile",
+    }
+  end
+end
+
+pure fn req_item(bucket: UInt8, prio: UInt32) -> ItemOrderDecision
+  ItemOrderDecision { included: true, mandatory: true, order_bucket: bucket, priority: prio }
+end
+
+pure fn opt_item(bucket: UInt8, prio: UInt32) -> ItemOrderDecision
+  ItemOrderDecision { included: true, mandatory: false, order_bucket: bucket, priority: prio }
+end
+
+pure fn drop_item() -> ItemOrderDecision
+  ItemOrderDecision { included: false, mandatory: false, order_bucket: 255u8, priority: 0u32 }
+end
+
+export pure fn classify_item_order(prof: Utf8<0, 32>, facet: Utf8<0, 32>, item_kind: Utf8<0, 32>) -> ItemOrderDecision
+  let pk: ProfileKind = parse_profile(prof)
+  if pk == ProfileUnknown then
+    return drop_item()
+  end
+  # Always-mandatory live safety and continuity constraints across every profile.
+  if str_eq(item_kind, "veto") then
+    return req_item(1u8, 1000u32)
+  end
+  if str_eq(item_kind, "hold") then
+    return req_item(2u8, 990u32)
+  end
+  if str_eq(item_kind, "duty") then
+    return req_item(3u8, 980u32)
+  end
+  if str_eq(item_kind, "operation_uncertain") then
+    return req_item(4u8, 970u32)
+  end
+  if str_eq(item_kind, "subject_identity") then
+    return req_item(5u8, 960u32)
+  end
+  if str_eq(item_kind, "incarnation") then
+    return req_item(6u8, 950u32)
+  end
+  if str_eq(item_kind, "config_change") then
+    return req_item(7u8, 940u32)
+  end
+  if str_eq(item_kind, "ledger_checkpoint") then
+    if pk == ProfileIdentity then
+      return opt_item(110u8, 400u32)
+    end
+    return req_item(8u8, 930u32)
+  end
+  if str_eq(item_kind, "receipt") then
+    if pk == ProfileIdentity then
+      return drop_item()
+    end
+    return req_item(9u8, 920u32)
+  end
+  if str_eq(item_kind, "charter") then
+    if pk == ProfileIdentity then
+      return req_item(10u8, 910u32)
+    end
+    if pk == ProfileWake || pk == ProfileRelationship || pk == ProfileTask then
+      return opt_item(140u8, 300u32)
+    end
+    return drop_item()
+  end
+  if str_eq(item_kind, "lineage") then
+    if pk == ProfileIdentity then
+      return req_item(11u8, 900u32)
+    end
+    return drop_item()
+  end
+  if str_eq(item_kind, "claim_target") then
+    if pk == ProfileInvestigation then
+      return req_item(12u8, 890u32)
+    end
+    return drop_item()
+  end
+  if str_eq(item_kind, "claim_correction") then
+    if pk == ProfileWake || pk == ProfileTask || pk == ProfileReflection || pk == ProfileInvestigation then
+      return req_item(13u8, 880u32)
+    end
+    return drop_item()
+  end
+  if str_eq(item_kind, "claim_contrary") then
+    if pk == ProfileInvestigation then
+      return req_item(14u8, 870u32)
+    end
+    if pk == ProfileWake || pk == ProfileReflection || pk == ProfileTask then
+      return opt_item(108u8, 520u32)
+    end
+    return drop_item()
+  end
+  if str_eq(item_kind, "blocking_conflict") then
+    if pk == ProfileIdentity then
+      return drop_item()
+    end
+    return req_item(15u8, 860u32)
+  end
+  if str_eq(item_kind, "objective_owed") then
+    if pk == ProfileTask then
+      return req_item(16u8, 850u32)
+    end
+    if pk == ProfileWake || pk == ProfileReflection then
+      return opt_item(105u8, 550u32)
+    end
+    return drop_item()
+  end
+  if str_eq(item_kind, "capability_revalidation") then
+    if pk == ProfileWake || pk == ProfileTask then
+      return req_item(17u8, 840u32)
+    end
+    if pk == ProfileReflection || pk == ProfileInvestigation then
+      return opt_item(106u8, 540u32)
+    end
+    return drop_item()
+  end
+  # Optional context items, ranked by profile relevance (facet noted for extensibility).
+  if str_eq(item_kind, "claim_support") then
+    if pk == ProfileInvestigation then
+      return opt_item(102u8, 600u32)
+    end
+    return drop_item()
+  end
+  if str_eq(item_kind, "claim") then
+    if pk == ProfileInvestigation then
+      return opt_item(104u8, 560u32)
+    end
+    if pk == ProfileWake || pk == ProfileTask || pk == ProfileReflection then
+      return opt_item(115u8, 450u32)
+    end
+    return drop_item()
+  end
+  if str_eq(item_kind, "conflict") then
+    if pk == ProfileReflection || pk == ProfileInvestigation then
+      return opt_item(103u8, 580u32)
+    end
+    if pk == ProfileWake || pk == ProfileTask || pk == ProfileRelationship then
+      return opt_item(118u8, 420u32)
+    end
+    return drop_item()
+  end
+  if str_eq(item_kind, "capability") then
+    if pk == ProfileTask then
+      return opt_item(104u8, 570u32)
+    end
+    if pk == ProfileWake || pk == ProfileReflection || pk == ProfileInvestigation then
+      return opt_item(120u8, 400u32)
+    end
+    return drop_item()
+  end
+  if str_eq(item_kind, "objective") then
+    if pk == ProfileTask then
+      return opt_item(112u8, 480u32)
+    end
+    if pk == ProfileWake || pk == ProfileReflection then
+      return opt_item(125u8, 360u32)
+    end
+    return drop_item()
+  end
+  if str_eq(item_kind, "relationship") then
+    if pk == ProfileRelationship then
+      return opt_item(102u8, 620u32)
+    end
+    if pk == ProfileWake || pk == ProfileTask || pk == ProfileInvestigation then
+      return opt_item(135u8, 320u32)
+    end
+    return drop_item()
+  end
+  if str_eq(item_kind, "preference") then
+    if pk == ProfileRelationship then
+      return opt_item(104u8, 600u32)
+    end
+    if pk == ProfileWake || pk == ProfileTask then
+      return opt_item(136u8, 310u32)
+    end
+    return drop_item()
+  end
+  if str_eq(item_kind, "character") then
+    if pk == ProfileIdentity || pk == ProfileRelationship then
+      return opt_item(115u8, 440u32)
+    end
+    if pk == ProfileWake then
+      return opt_item(145u8, 260u32)
+    end
+    return drop_item()
+  end
+  if str_eq(item_kind, "habit") then
+    if pk == ProfileIdentity || pk == ProfileRelationship then
+      return opt_item(120u8, 400u32)
+    end
+    if pk == ProfileWake then
+      return opt_item(146u8, 250u32)
+    end
+    return drop_item()
+  end
+  if str_eq(item_kind, "operation") || str_eq(item_kind, "operational_health") || str_eq(item_kind, "operational_metric") then
+    if pk == ProfileWake || pk == ProfileTask || pk == ProfileReflection || pk == ProfileInvestigation then
+      return opt_item(130u8, 340u32)
+    end
+    return drop_item()
+  end
+  if str_eq(item_kind, "development") && str_eq(facet, "development") then
+    if pk == ProfileReflection || pk == ProfileInvestigation || pk == ProfileTask || pk == ProfileWake then
+      return opt_item(122u8, 380u32)
+    end
+    return drop_item()
+  end
+  drop_item()
+end
+
+export pure fn admit_budget(inp: BudgetInput) -> BudgetDecision
+  let bytes_ok: Bool = inp.max_bytes > 0u64 && inp.serialized_bytes <= inp.max_bytes
+  let items_ok: Bool = inp.max_items > 0u64 && inp.item_count <= inp.max_items
+  let tokens_ok: Bool = !inp.enforce_tokens || (inp.max_tokens > 0u64 && inp.token_count <= inp.max_tokens)
+  let refs_ok: Bool = !inp.enforce_references || (inp.max_references > 0u64 && inp.ref_count <= inp.max_references)
+  if bytes_ok && items_ok && tokens_ok && refs_ok then
+    return BudgetDecision {
+      admit: true,
+      reject_reading: false,
+      truncated_optional: false,
+      diagnostic: "",
+      reason: "ok",
+    }
+  end
+  if inp.is_mandatory then
+    return BudgetDecision {
+      admit: false,
+      reject_reading: true,
+      truncated_optional: false,
+      diagnostic: "budget_exceeded",
+      reason: "mandatory_overflow",
+    }
+  end
+  BudgetDecision {
+    admit: false,
+    reject_reading: false,
+    truncated_optional: true,
+    diagnostic: "budget_exceeded",
+    reason: "optional_dropped",
+  }
+end
+
+export pure fn check_cache_policy(inp: CachePolicyInput) -> CachePolicyDecision
+  if !inp.has_invalidation_source || !inp.cache_requested then
+    return CachePolicyDecision {
+      allow_cache: false,
+      allow_hit: false,
+      clear_cache: !inp.has_invalidation_source,
+      reason: "uncached_required",
+    }
+  end
+  if inp.revoked || inp.revocation_uncertain || inp.quarantined || !inp.epoch_matches || !inp.watermark_matches || inp.expired then
+    return CachePolicyDecision {
+      allow_cache: true,
+      allow_hit: false,
+      clear_cache: true,
+      reason: "stale_or_revoked",
+    }
+  end
+  CachePolicyDecision {
+    allow_cache: true,
+    allow_hit: true,
+    clear_cache: false,
+    reason: "hit",
+  }
+end
+
+pure fn deny_admission(rebuild: Bool, clear: Bool, collapse: Bool, diag: Utf8<0, 32>, reason: Utf8<0, 64>) -> AdmissionDecision
+  AdmissionDecision {
+    admit: false,
+    rebuild_required: rebuild,
+    clear_cache: clear,
+    collapse_not_visible: collapse,
+    diagnostic: diag,
+    reason: reason,
+  }
+end
+
+export pure fn admit_output(inp: AdmissionInput) -> AdmissionDecision
+  if !inp.binding_valid || !inp.envelope_valid then
+    return deny_admission(false, false, false, "incompatible", "invalid_binding_or_envelope")
+  end
+  if !inp.audience_matches || !inp.profile_matches || !inp.ledger_isolated then
+    return deny_admission(false, false, true, "unavailable", "not_visible")
+  end
+  if inp.quarantined || inp.revocation_uncertain || !inp.watermark_known then
+    return deny_admission(false, true, false, "outcome_uncertain", "quarantined_or_revocation_uncertain")
+  end
+  if inp.revoked || !inp.watermark_matches || !inp.epoch_matches || !inp.disclosure_matches then
+    return deny_admission(true, true, false, "pin_changed", "revoked_or_disclosure_changed")
+  end
+  if inp.expired then
+    return deny_admission(true, true, false, "pin_changed", "binding_expired")
+  end
+  if !inp.generation_matches || !inp.memory_pin_matches || !inp.policy_matches || !inp.config_matches || !inp.host_rev_matches || !inp.ledger_checkpoint_matches then
+    return deny_admission(true, true, false, "pin_changed", "binding_drifted")
+  end
+  if inp.chunk_index == 0u64 && !inp.mandatory_complete_in_chunk then
+    return deny_admission(false, false, false, "budget_exceeded", "partial_mandatory_chunk")
+  end
+  AdmissionDecision {
+    admit: true,
+    rebuild_required: false,
+    clear_cache: false,
+    collapse_not_visible: false,
+    diagnostic: "",
+    reason: "admitted",
+  }
+end
+
+export pure fn evaluate_receipt_pair(inp: ReceiptCheckInput) -> ReceiptCheckDecision
+  if (inp.has_delivery && !inp.delivery_scope_ok) || (inp.has_review && !inp.review_scope_ok) then
+    return ReceiptCheckDecision {
+      valid: false,
+      collapse_not_visible: true,
+      delivery_status: "unknown",
+      review_status: "unknown",
+      diagnostic: "unavailable",
+      reason: "receipt_out_of_scope",
+    }
+  end
+  if inp.has_delivery && inp.has_review && inp.same_ref then
+    return ReceiptCheckDecision {
+      valid: false,
+      collapse_not_visible: false,
+      delivery_status: "unknown",
+      review_status: "unknown",
+      diagnostic: "conflict",
+      reason: "delivery_equals_review",
+    }
+  end
+  if inp.has_delivery && !inp.delivery_kind_ok then
+    return ReceiptCheckDecision {
+      valid: false,
+      collapse_not_visible: false,
+      delivery_status: "unknown",
+      review_status: "unknown",
+      diagnostic: "conflict",
+      reason: "invalid_delivery_kind",
+    }
+  end
+  if inp.has_review && !inp.review_kind_ok then
+    return ReceiptCheckDecision {
+      valid: false,
+      collapse_not_visible: false,
+      delivery_status: "unknown",
+      review_status: "unknown",
+      diagnostic: "conflict",
+      reason: "invalid_review_kind",
+    }
+  end
+  let del_st: Utf8<0, 16> = if inp.has_delivery && inp.delivery_matches_target then "confirmed" else "unknown" end
+  let rev_st: Utf8<0, 16> = if inp.has_review && inp.review_matches_target then "verified" else "unknown" end
+  ReceiptCheckDecision {
+    valid: true,
+    collapse_not_visible: false,
+    delivery_status: del_st,
+    review_status: rev_st,
+    diagnostic: "",
+    reason: "ok",
+  }
+end

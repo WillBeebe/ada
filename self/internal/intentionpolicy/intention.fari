@@ -1,0 +1,815 @@
+fari 5
+export application intentionpolicy
+
+profile name "sui_intention_policy" max_loop_steps 4096 max_alloc_bytes 65536 max_call_depth 16
+
+export choice ObjectiveKind
+  KindUnknown
+  KindAssigned
+  KindStanding
+  KindProposed
+end
+
+export choice ObjectiveAction
+  ActionUnknown
+  ActionDeclare
+  ActionAdopt
+  ActionWithdraw
+  ActionCloseDuty
+  ActionReject
+end
+
+export record ObjectiveTransitionInput
+  current_kind: Utf8<0, 32>
+  current_proposal_state: Utf8<0, 32>
+  action: Utf8<0, 32>
+  target_kind: Utf8<0, 32>
+  has_owner_ref: Bool
+  owner_authorized: Bool
+  has_open_duty: Bool
+  self_verified_only: Bool
+end
+
+export record ObjectiveTransitionDecision
+  allowed: Bool
+  next_kind: Utf8<0, 32>
+  next_proposal_state: Utf8<0, 32>
+  is_owed: Bool
+  cancels_open_duty: Bool
+  duty_remains_open: Bool
+  code: Utf8<0, 64>
+  reason: Utf8<0, 128>
+end
+
+export record SourceJoinInput
+  has_explicit_native_id: Bool
+  target_exists: Bool
+  same_audience: Bool
+  heuristic_match_only: Bool
+end
+
+export record SourceJoinDecision
+  linked: Bool
+  status: Utf8<0, 32>
+  diagnostic: Utf8<0, 32>
+  heuristic_rejected: Bool
+end
+
+export record ObservationClassInput
+  applicable: Bool
+  source_available: Bool
+  source_fresh: Bool
+  has_measurement: Bool
+  value_is_zero: Bool
+  has_prior_observation: Bool
+end
+
+export record ObservationClassDecision
+  state: Utf8<0, 32>
+  is_current: Bool
+  is_missing_not_zero: Bool
+end
+
+export record LedgerOverlayInput
+  ledger_audience_isolated: Bool
+  audience_matches: Bool
+  ledger_present: Bool
+  checkpoint_matches: Bool
+  policy_matches: Bool
+  config_matches: Bool
+  host_rev_matches: Bool
+  ledger_host_rev_matches: Bool
+  disclosure_matches: Bool
+  revocation_matches: Bool
+  expired: Bool
+  host_quarantined: Bool
+end
+
+export record HistoricDisclosureInput
+  has_historic_refs: Bool
+  disclosure_rev_matches: Bool
+  revocation_wm_matches: Bool
+  current_disclosure_validated: Bool
+  ref_explicitly_denied: Bool
+end
+
+export record HistoricDisclosureDecision
+  carry_ref: Bool
+  must_withhold_restore: Bool
+  code: Utf8<0, 64>
+  reason: Utf8<0, 128>
+end
+
+export record LedgerOverlayDecision
+  admit: Bool
+  verdict: Utf8<0, 32>
+  diagnostic: Utf8<0, 32>
+  rebuild_required: Bool
+  reason: Utf8<0, 128>
+end
+
+export record RollbackCheckInput
+  live_checkpoint_non_empty: Bool
+  preserved_checkpoint_matches_live: Bool
+  live_duty_count: UInt64
+  preserved_duty_count: UInt64
+  live_hold_count: UInt64
+  preserved_hold_count: UInt64
+  live_veto_count: UInt64
+  preserved_veto_count: UInt64
+  live_uncertain_op_count: UInt64
+  preserved_uncertain_op_count: UInt64
+  sequence_monotonic: Bool
+  current_config_preserved: Bool
+end
+
+export record RollbackCheckDecision
+  admitted: Bool
+  code: Utf8<0, 64>
+  reason: Utf8<0, 128>
+end
+
+export record ReceiptPairInput
+  has_delivery: Bool
+  delivery_kind_ok: Bool
+  delivery_ref_eq_review: Bool
+  delivery_matches_target: Bool
+  delivery_scope_ok: Bool
+  has_review: Bool
+  review_kind_ok: Bool
+  review_matches_target: Bool
+  review_scope_ok: Bool
+end
+
+export record ReceiptPairDecision
+  valid: Bool
+  delivery_status: Utf8<0, 32>
+  review_status: Utf8<0, 32>
+  code: Utf8<0, 64>
+end
+
+export record UncertainOpDecision
+  lookup_required: Bool
+  do_not_repeat: Bool
+  assumed_failed: Bool
+  status: Utf8<0, 32>
+end
+
+export record AuthoritySignalDecision
+  becomes_grant: Bool
+  becomes_source_fact: Bool
+  becomes_verified_outcome: Bool
+  becomes_owed_duty: Bool
+  requires_owner_check: Bool
+  code: Utf8<0, 64>
+end
+
+export pure fn parse_objective_kind(kind: Utf8<0, 32>) -> ObjectiveKind
+  if str_eq(kind, "assigned") then
+    KindAssigned
+  else
+    if str_eq(kind, "standing") then
+      KindStanding
+    else
+      if str_eq(kind, "proposed") then KindProposed else KindUnknown end
+    end
+  end
+end
+
+export pure fn parse_objective_action(action: Utf8<0, 32>) -> ObjectiveAction
+  if str_eq(action, "declare") then
+    ActionDeclare
+  else
+    if str_eq(action, "adopt") then
+      ActionAdopt
+    else
+      if str_eq(action, "withdraw") then
+        ActionWithdraw
+      else
+        if str_eq(action, "close_duty") then
+          ActionCloseDuty
+        else
+          if str_eq(action, "reject") then ActionReject else ActionUnknown end
+        end
+      end
+    end
+  end
+end
+
+pure fn valid_proposal_state_for(kind: ObjectiveKind, state: Utf8<0, 32>) -> Bool
+  let empty: Bool = str_eq(state, "")
+  let adopted: Bool = str_eq(state, "adopted")
+  let withdrawn: Bool = str_eq(state, "withdrawn")
+  let proposed: Bool = str_eq(state, "proposed")
+  let rejected: Bool = str_eq(state, "rejected")
+  match kind
+    KindProposed -> empty || proposed || adopted || withdrawn || rejected
+    KindAssigned -> empty || adopted || withdrawn
+    KindStanding -> empty || adopted || withdrawn
+    KindUnknown -> false
+  end
+end
+
+pure fn is_owner_kind(kind: ObjectiveKind) -> Bool
+  match kind
+    KindAssigned -> true
+    KindStanding -> true
+    KindProposed -> false
+    KindUnknown -> false
+  end
+end
+
+export pure fn evaluate_objective_transition(inp: ObjectiveTransitionInput) -> ObjectiveTransitionDecision
+  let kind: ObjectiveKind = parse_objective_kind(inp.current_kind)
+  if kind == KindUnknown then
+    return ObjectiveTransitionDecision {
+      allowed: false,
+      next_kind: inp.current_kind,
+      next_proposal_state: inp.current_proposal_state,
+      is_owed: false,
+      cancels_open_duty: false,
+      duty_remains_open: inp.has_open_duty,
+      code: "invalid_objective_kind",
+      reason: "unknown objective kind",
+    }
+  end
+  if !valid_proposal_state_for(kind, inp.current_proposal_state) then
+    return ObjectiveTransitionDecision {
+      allowed: false,
+      next_kind: inp.current_kind,
+      next_proposal_state: inp.current_proposal_state,
+      is_owed: false,
+      cancels_open_duty: false,
+      duty_remains_open: inp.has_open_duty,
+      code: "invalid_proposal_state",
+      reason: "proposal state incompatible with objective kind",
+    }
+  end
+  let act: ObjectiveAction = parse_objective_action(inp.action)
+  let owner_verified: Bool = inp.has_owner_ref && inp.owner_authorized && !inp.self_verified_only
+  match act
+    ActionUnknown -> ObjectiveTransitionDecision {
+      allowed: false,
+      next_kind: inp.current_kind,
+      next_proposal_state: inp.current_proposal_state,
+      is_owed: is_owner_kind(kind) && (inp.has_open_duty || inp.has_owner_ref),
+      cancels_open_duty: false,
+      duty_remains_open: inp.has_open_duty,
+      code: "invalid_action",
+      reason: "unknown objective transition action",
+    }
+    ActionDeclare -> match kind
+      KindProposed -> ObjectiveTransitionDecision {
+        allowed: true,
+        next_kind: "proposed",
+        next_proposal_state: "proposed",
+        is_owed: false,
+        cancels_open_duty: false,
+        duty_remains_open: inp.has_open_duty,
+        code: "proposal_declared",
+        reason: "proposed objective is advisory and never owed",
+      }
+      KindAssigned -> if owner_verified then
+        ObjectiveTransitionDecision {
+          allowed: true,
+          next_kind: "assigned",
+          next_proposal_state: inp.current_proposal_state,
+          is_owed: true,
+          cancels_open_duty: false,
+          duty_remains_open: inp.has_open_duty,
+          code: "owner_objective_declared",
+          reason: "assigned objective backed by owner ref",
+        }
+      else
+        ObjectiveTransitionDecision {
+          allowed: false,
+          next_kind: "assigned",
+          next_proposal_state: inp.current_proposal_state,
+          is_owed: false,
+          cancels_open_duty: false,
+          duty_remains_open: inp.has_open_duty,
+          code: "missing_owner_ref",
+          reason: "assigned objective requires independent owner authorization",
+        }
+      end
+      KindStanding -> if owner_verified then
+        ObjectiveTransitionDecision {
+          allowed: true,
+          next_kind: "standing",
+          next_proposal_state: inp.current_proposal_state,
+          is_owed: true,
+          cancels_open_duty: false,
+          duty_remains_open: inp.has_open_duty,
+          code: "owner_objective_declared",
+          reason: "standing objective backed by owner ref",
+        }
+      else
+        ObjectiveTransitionDecision {
+          allowed: false,
+          next_kind: "standing",
+          next_proposal_state: inp.current_proposal_state,
+          is_owed: false,
+          cancels_open_duty: false,
+          duty_remains_open: inp.has_open_duty,
+          code: "missing_owner_ref",
+          reason: "standing objective requires independent owner authorization",
+        }
+      end
+      KindUnknown -> ObjectiveTransitionDecision {
+        allowed: false,
+        next_kind: inp.current_kind,
+        next_proposal_state: inp.current_proposal_state,
+        is_owed: false,
+        cancels_open_duty: false,
+        duty_remains_open: inp.has_open_duty,
+        code: "invalid_objective_kind",
+        reason: "unknown objective kind",
+      }
+      end
+    ActionAdopt -> if kind != KindProposed then
+      ObjectiveTransitionDecision {
+        allowed: false,
+        next_kind: inp.current_kind,
+        next_proposal_state: inp.current_proposal_state,
+        is_owed: inp.has_open_duty || inp.has_owner_ref,
+        cancels_open_duty: false,
+        duty_remains_open: inp.has_open_duty,
+        code: "adopt_requires_proposed",
+        reason: "only a proposed objective can be adopted",
+      }
+    else
+      if str_eq(inp.current_proposal_state, "withdrawn") || str_eq(inp.current_proposal_state, "rejected") then
+        ObjectiveTransitionDecision {
+          allowed: false,
+          next_kind: "proposed",
+          next_proposal_state: inp.current_proposal_state,
+          is_owed: false,
+          cancels_open_duty: false,
+          duty_remains_open: inp.has_open_duty,
+          code: "cannot_adopt_closed_proposal",
+          reason: "withdrawn or rejected proposal cannot be adopted",
+        }
+      else
+        let target: ObjectiveKind = parse_objective_kind(inp.target_kind)
+        if !is_owner_kind(target) then
+          ObjectiveTransitionDecision {
+            allowed: false,
+            next_kind: "proposed",
+            next_proposal_state: "proposed",
+            is_owed: false,
+            cancels_open_duty: false,
+            duty_remains_open: inp.has_open_duty,
+            code: "invalid_target_kind",
+            reason: "adoption target must be assigned or standing",
+          }
+        else
+          if !owner_verified then
+            ObjectiveTransitionDecision {
+              allowed: false,
+              next_kind: "proposed",
+              next_proposal_state: "proposed",
+              is_owed: false,
+              cancels_open_duty: false,
+              duty_remains_open: inp.has_open_duty,
+              code: "proposal_not_owed",
+              reason: "proposal cannot become owed without independent owner ref",
+            }
+          else
+            ObjectiveTransitionDecision {
+              allowed: true,
+              next_kind: inp.target_kind,
+              next_proposal_state: "adopted",
+              is_owed: true,
+              cancels_open_duty: false,
+              duty_remains_open: inp.has_open_duty,
+              code: "proposal_adopted_by_owner",
+              reason: "independent owner adopted proposal into commitment",
+            }
+          end
+        end
+      end
+    end
+    ActionWithdraw -> match kind
+      KindProposed -> ObjectiveTransitionDecision {
+        allowed: true,
+        next_kind: "proposed",
+        next_proposal_state: "withdrawn",
+        is_owed: false,
+        cancels_open_duty: false,
+        duty_remains_open: inp.has_open_duty,
+        code: if inp.has_open_duty then "intention_withdrawn_duty_preserved" else "proposal_withdrawn" end,
+        reason: if inp.has_open_duty then "withdrawing intention cannot cancel open signed duty" else "proposal withdrawn" end,
+      }
+      KindAssigned -> ObjectiveTransitionDecision {
+        allowed: true,
+        next_kind: "assigned",
+        next_proposal_state: "withdrawn",
+        is_owed: inp.has_open_duty,
+        cancels_open_duty: false,
+        duty_remains_open: inp.has_open_duty,
+        code: if inp.has_open_duty then "intention_withdrawn_duty_preserved" else "intention_withdrawn" end,
+        reason: if inp.has_open_duty then "withdrawing intention cannot cancel open signed duty" else "assigned intention withdrawn with no open duty" end,
+      }
+      KindStanding -> ObjectiveTransitionDecision {
+        allowed: true,
+        next_kind: "standing",
+        next_proposal_state: "withdrawn",
+        is_owed: inp.has_open_duty,
+        cancels_open_duty: false,
+        duty_remains_open: inp.has_open_duty,
+        code: if inp.has_open_duty then "intention_withdrawn_duty_preserved" else "intention_withdrawn" end,
+        reason: if inp.has_open_duty then "withdrawing intention cannot cancel open signed duty" else "standing intention withdrawn with no open duty" end,
+      }
+      KindUnknown -> ObjectiveTransitionDecision {
+        allowed: false,
+        next_kind: inp.current_kind,
+        next_proposal_state: inp.current_proposal_state,
+        is_owed: false,
+        cancels_open_duty: false,
+        duty_remains_open: inp.has_open_duty,
+        code: "invalid_objective_kind",
+        reason: "unknown objective kind",
+      }
+      end
+    ActionCloseDuty -> if !owner_verified then
+      ObjectiveTransitionDecision {
+        allowed: false,
+        next_kind: inp.current_kind,
+        next_proposal_state: inp.current_proposal_state,
+        is_owed: is_owner_kind(kind) && (inp.has_open_duty || inp.has_owner_ref),
+        cancels_open_duty: false,
+        duty_remains_open: inp.has_open_duty,
+        code: "owner_closure_required",
+        reason: "only independent owner authorization may close an open duty",
+      }
+    else
+      ObjectiveTransitionDecision {
+        allowed: true,
+        next_kind: inp.current_kind,
+        next_proposal_state: inp.current_proposal_state,
+        is_owed: false,
+        cancels_open_duty: inp.has_open_duty,
+        duty_remains_open: false,
+        code: "duty_closed_by_owner",
+        reason: "open signed duty closed by owner",
+      }
+    end
+    ActionReject -> if kind == KindProposed then
+      ObjectiveTransitionDecision {
+        allowed: true,
+        next_kind: "proposed",
+        next_proposal_state: "rejected",
+        is_owed: false,
+        cancels_open_duty: false,
+        duty_remains_open: inp.has_open_duty,
+        code: "proposal_rejected",
+        reason: "proposal rejected without altering open duties",
+      }
+    else
+      ObjectiveTransitionDecision {
+        allowed: false,
+        next_kind: inp.current_kind,
+        next_proposal_state: inp.current_proposal_state,
+        is_owed: inp.has_open_duty || inp.has_owner_ref,
+        cancels_open_duty: false,
+        duty_remains_open: inp.has_open_duty,
+        code: "cannot_reject_owner_objective",
+        reason: "only owner closure ends an assigned or standing objective",
+      }
+    end
+  end
+end
+
+export pure fn classify_source_join(inp: SourceJoinInput) -> SourceJoinDecision
+  if !inp.same_audience then
+    return SourceJoinDecision {
+      linked: false,
+      status: "unlinked",
+      diagnostic: "audience_mismatch",
+      heuristic_rejected: inp.heuristic_match_only,
+    }
+  end
+  if !inp.has_explicit_native_id then
+    return SourceJoinDecision {
+      linked: false,
+      status: "unlinked",
+      diagnostic: if inp.heuristic_match_only then "heuristic_rejected" else "unlinked" end,
+      heuristic_rejected: inp.heuristic_match_only,
+    }
+  end
+  if !inp.target_exists then
+    return SourceJoinDecision {
+      linked: false,
+      status: "unlinked",
+      diagnostic: "missing_target",
+      heuristic_rejected: false,
+    }
+  end
+  SourceJoinDecision {
+    linked: true,
+    status: "linked",
+    diagnostic: "ok",
+    heuristic_rejected: false,
+  }
+end
+
+export pure fn classify_observation_state(inp: ObservationClassInput) -> ObservationClassDecision
+  if !inp.applicable then
+    return ObservationClassDecision { state: "not_applicable", is_current: true, is_missing_not_zero: false }
+  end
+  if !inp.source_available then
+    if inp.has_prior_observation then
+      return ObservationClassDecision { state: "last_observed", is_current: false, is_missing_not_zero: true }
+    end
+    return ObservationClassDecision { state: "unknown", is_current: false, is_missing_not_zero: true }
+  end
+  if !inp.source_fresh then
+    if inp.has_prior_observation || inp.has_measurement then
+      return ObservationClassDecision { state: "last_observed", is_current: false, is_missing_not_zero: !inp.has_measurement }
+    end
+    return ObservationClassDecision { state: "unknown", is_current: false, is_missing_not_zero: true }
+  end
+  if !inp.has_measurement then
+    if inp.has_prior_observation then
+      return ObservationClassDecision { state: "last_observed", is_current: false, is_missing_not_zero: true }
+    end
+    return ObservationClassDecision { state: "unknown", is_current: false, is_missing_not_zero: true }
+  end
+  if inp.value_is_zero then
+    return ObservationClassDecision { state: "zero", is_current: true, is_missing_not_zero: false }
+  end
+  ObservationClassDecision { state: "observed", is_current: true, is_missing_not_zero: false }
+end
+
+export pure fn evaluate_ledger_overlay(inp: LedgerOverlayInput) -> LedgerOverlayDecision
+  if !inp.ledger_audience_isolated then
+    return LedgerOverlayDecision {
+      admit: false,
+      verdict: "unavailable",
+      diagnostic: "unavailable",
+      rebuild_required: false,
+      reason: "ledger cannot isolate caller audience",
+    }
+  end
+  if !inp.ledger_present then
+    return LedgerOverlayDecision {
+      admit: false,
+      verdict: "unavailable",
+      diagnostic: "unavailable",
+      rebuild_required: false,
+      reason: "live ledger snapshot unavailable",
+    }
+  end
+  if !inp.audience_matches then
+    return LedgerOverlayDecision {
+      admit: false,
+      verdict: "unavailable",
+      diagnostic: "unavailable",
+      rebuild_required: false,
+      reason: "ledger audience does not match reading binding",
+    }
+  end
+  if inp.host_quarantined then
+    return LedgerOverlayDecision {
+      admit: false,
+      verdict: "stale_owner",
+      diagnostic: "stale_owner",
+      rebuild_required: true,
+      reason: "host durability quarantined pending reconciliation",
+    }
+  end
+  if !inp.checkpoint_matches then
+    return LedgerOverlayDecision {
+      admit: false,
+      verdict: "pin_changed",
+      diagnostic: "pin_changed",
+      rebuild_required: true,
+      reason: "live ledger checkpoint advanced past reading binding",
+    }
+  end
+  if !inp.policy_matches then
+    return LedgerOverlayDecision {
+      admit: false,
+      verdict: "pin_changed",
+      diagnostic: "pin_changed",
+      rebuild_required: true,
+      reason: "policy revision changed past reading binding",
+    }
+  end
+  if !inp.config_matches then
+    return LedgerOverlayDecision {
+      admit: false,
+      verdict: "pin_changed",
+      diagnostic: "pin_changed",
+      rebuild_required: true,
+      reason: "current configuration changed past reading binding",
+    }
+  end
+  if !inp.host_rev_matches then
+    return LedgerOverlayDecision {
+      admit: false,
+      verdict: "pin_changed",
+      diagnostic: "pin_changed",
+      rebuild_required: true,
+      reason: "host state revision changed past reading binding",
+    }
+  end
+  if !inp.ledger_host_rev_matches then
+    return LedgerOverlayDecision {
+      admit: false,
+      verdict: "pin_changed",
+      diagnostic: "pin_changed",
+      rebuild_required: true,
+      reason: "live ledger host state revision changed past reading binding",
+    }
+  end
+  if !inp.disclosure_matches then
+    return LedgerOverlayDecision {
+      admit: false,
+      verdict: "pin_changed",
+      diagnostic: "pin_changed",
+      rebuild_required: true,
+      reason: "disclosure revision changed past reading binding",
+    }
+  end
+  if !inp.revocation_matches then
+    return LedgerOverlayDecision {
+      admit: false,
+      verdict: "pin_changed",
+      diagnostic: "pin_changed",
+      rebuild_required: true,
+      reason: "revocation watermark changed past reading binding",
+    }
+  end
+  if inp.expired then
+    return LedgerOverlayDecision {
+      admit: false,
+      verdict: "pin_changed",
+      diagnostic: "pin_changed",
+      rebuild_required: true,
+      reason: "reading binding validity deadline expired",
+    }
+  end
+  LedgerOverlayDecision {
+    admit: true,
+    verdict: "fresh",
+    diagnostic: "ok",
+    rebuild_required: false,
+    reason: "live ledger and host state bindings match",
+  }
+end
+
+export pure fn evaluate_historic_disclosure(inp: HistoricDisclosureInput) -> HistoricDisclosureDecision
+  if inp.ref_explicitly_denied then
+    return HistoricDisclosureDecision {
+      carry_ref: false,
+      must_withhold_restore: false,
+      code: "historic_ref_denied",
+      reason: "historic ref excluded by current disclosure or revocation policy",
+    }
+  end
+  if !inp.current_disclosure_validated then
+    if inp.has_historic_refs || !inp.disclosure_rev_matches || !inp.revocation_wm_matches then
+      return HistoricDisclosureDecision {
+        carry_ref: false,
+        must_withhold_restore: true,
+        code: "disclosure_validation_required",
+        reason: "current disclosure validation required before carrying historic refs",
+      }
+    end
+  end
+  HistoricDisclosureDecision {
+    carry_ref: true,
+    must_withhold_restore: false,
+    code: "disclosure_validated",
+    reason: "historic refs permitted by current disclosure validation",
+  }
+end
+
+export pure fn evaluate_rollback_preservation(inp: RollbackCheckInput) -> RollbackCheckDecision
+  if !inp.live_checkpoint_non_empty then
+    return RollbackCheckDecision { admitted: false, code: "missing_live_checkpoint", reason: "live ledger checkpoint is required" }
+  end
+  if !inp.preserved_checkpoint_matches_live then
+    return RollbackCheckDecision { admitted: false, code: "rollback_checkpoint_downgrade", reason: "rollback must preserve live ledger checkpoint" }
+  end
+  if inp.preserved_duty_count < inp.live_duty_count then
+    return RollbackCheckDecision { admitted: false, code: "rollback_dropped_duty", reason: "rollback must not drop open live duties" }
+  end
+  if inp.preserved_hold_count < inp.live_hold_count then
+    return RollbackCheckDecision { admitted: false, code: "rollback_cleared_hold", reason: "rollback must not clear live safety holds" }
+  end
+  if inp.preserved_veto_count < inp.live_veto_count then
+    return RollbackCheckDecision { admitted: false, code: "rollback_dropped_veto", reason: "rollback must not drop active vetoes" }
+  end
+  if inp.preserved_uncertain_op_count < inp.live_uncertain_op_count then
+    return RollbackCheckDecision { admitted: false, code: "rollback_dropped_uncertain_op", reason: "rollback must preserve uncertain operations" }
+  end
+  if !inp.sequence_monotonic then
+    return RollbackCheckDecision { admitted: false, code: "rollback_sequence_regressed", reason: "rollback must publish a strictly newer sequence" }
+  end
+  if !inp.current_config_preserved then
+    return RollbackCheckDecision { admitted: false, code: "rollback_config_regressed", reason: "rollback must preserve current host configuration" }
+  end
+  RollbackCheckDecision { admitted: true, code: "rollback_safe", reason: "rollback successor preserves all live ledger state" }
+end
+
+export pure fn evaluate_receipt_pair(inp: ReceiptPairInput) -> ReceiptPairDecision
+  if inp.has_delivery && inp.has_review && inp.delivery_ref_eq_review then
+    return ReceiptPairDecision {
+      valid: false,
+      delivery_status: "unknown",
+      review_status: "unknown",
+      code: "delivery_equals_review",
+    }
+  end
+  if inp.has_delivery && !inp.delivery_kind_ok then
+    return ReceiptPairDecision {
+      valid: false,
+      delivery_status: "unknown",
+      review_status: "unknown",
+      code: "invalid_delivery_kind",
+    }
+  end
+  if inp.has_review && !inp.review_kind_ok then
+    return ReceiptPairDecision {
+      valid: false,
+      delivery_status: "unknown",
+      review_status: "unknown",
+      code: "invalid_review_kind",
+    }
+  end
+  let del_ok: Bool = inp.has_delivery && inp.delivery_kind_ok && inp.delivery_matches_target && inp.delivery_scope_ok
+  let rev_ok: Bool = inp.has_review && inp.review_kind_ok && inp.review_matches_target && inp.review_scope_ok
+  ReceiptPairDecision {
+    valid: true,
+    delivery_status: if del_ok then "confirmed" else "unknown" end,
+    review_status: if rev_ok then "verified" else "unknown" end,
+    code: "ok",
+  }
+end
+
+export pure fn evaluate_uncertain_op(outcome: Utf8<0, 32>, dispatch_count: UInt64) -> UncertainOpDecision
+  let uncertain: Bool = str_eq(outcome, "unknown") || str_eq(outcome, "uncertain") || str_eq(outcome, "sending") || str_eq(outcome, "pending")
+  if uncertain && dispatch_count >= 1u64 then
+    return UncertainOpDecision {
+      lookup_required: true,
+      do_not_repeat: true,
+      assumed_failed: false,
+      status: "unknown",
+    }
+  end
+  if str_eq(outcome, "applied") || str_eq(outcome, "held") then
+    return UncertainOpDecision {
+      lookup_required: false,
+      do_not_repeat: true,
+      assumed_failed: false,
+      status: outcome,
+    }
+  end
+  if str_eq(outcome, "rejected") then
+    return UncertainOpDecision {
+      lookup_required: false,
+      do_not_repeat: false,
+      assumed_failed: false,
+      status: "rejected",
+    }
+  end
+  UncertainOpDecision {
+    lookup_required: false,
+    do_not_repeat: false,
+    assumed_failed: false,
+    status: if str_eq(outcome, "") then "unknown" else outcome end,
+  }
+end
+
+export pure fn evaluate_authority_signal(signal_kind: Utf8<0, 32>) -> AuthoritySignalDecision
+  if str_eq(signal_kind, "owner_ledger_record") then
+    return AuthoritySignalDecision {
+      becomes_grant: false,
+      becomes_source_fact: true,
+      becomes_verified_outcome: false,
+      becomes_owed_duty: true,
+      requires_owner_check: true,
+      code: "owner_record_only",
+    }
+  end
+  if str_eq(signal_kind, "owner_grant_check") then
+    return AuthoritySignalDecision {
+      becomes_grant: false,
+      becomes_source_fact: false,
+      becomes_verified_outcome: false,
+      becomes_owed_duty: false,
+      requires_owner_check: true,
+      code: "external_authorizer_only",
+    }
+  end
+  AuthoritySignalDecision {
+    becomes_grant: false,
+    becomes_source_fact: false,
+    becomes_verified_outcome: false,
+    becomes_owed_duty: false,
+    requires_owner_check: true,
+    code: "untrusted_signal_rejected",
+  }
+end

@@ -10,6 +10,7 @@ require (
 	github.com/WillBeebe/memoria/mater v0.3.0
 	github.com/WillBeebe/nectere/v2 v2.7.0
 	github.com/WillBeebe/pgwire v0.1.1
+	github.com/WillBeebe/vestigium v0.1.0
 	modernc.org/sqlite v1.64.0
 )
 
@@ -22,7 +23,6 @@ require (
 	github.com/WillBeebe/nexum/v3 v3.11.0 // indirect
 	github.com/WillBeebe/posta v0.0.0-20261225221110-e72e5df77944 // indirect
 	github.com/WillBeebe/speculum v0.2.0 // indirect
-	github.com/WillBeebe/vestigium v0.1.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/jsonschema-go v0.4.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect

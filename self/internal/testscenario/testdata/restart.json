@@ -1,0 +1,61 @@
+{
+  "schema": "sui.scenario/v1",
+  "id": "restart-after-correction",
+  "synthetic": true,
+  "purpose": "Test oracle only. Aliases are not live IDs, pins, grants or serialized storage records.",
+  "clock": "2026-01-02T12:00:00Z",
+  "audience": {
+    "tenant": "demo",
+    "subject": "ada-01",
+    "principal": "operator-01",
+    "conversation": "alpha",
+    "purpose": "review",
+    "task": "task-1"
+  },
+  "initial": {
+    "incarnation": "i-41",
+    "configuration": "cfg-a",
+    "policy": "policy-1",
+    "history": [
+      {"id": "build-17", "kind": "observed", "source": "builds", "author": "builder", "build": 17},
+      {"id": "build-18", "kind": "observed", "source": "builds", "author": "builder", "build": 18, "supersedes": "build-17"},
+      {"id": "said-1", "kind": "reported", "source": "statements", "author": "peer-1", "assertion": "the old configuration could launch studies"}
+    ],
+    "competence": [
+      {"id": "panel-1", "capability": "review.go", "configuration": "cfg-a", "population": "standard", "method": "frozen-panel-1", "pass": 8, "fail": 1, "abstain": 1, "eligible": 10},
+      {"id": "panel-2", "capability": "parse.local", "configuration": "parser-1", "population": "syntax", "method": "deterministic-1", "pass": 3, "fail": 0, "abstain": 0, "eligible": 3}
+    ],
+    "dependencies": [
+      {"claim": "review-fit", "requires": ["panel-1", "cfg-a"]},
+      {"claim": "review-route", "requires": ["review-fit"]},
+      {"claim": "parser-fit", "requires": ["panel-2", "parser-1"]}
+    ],
+    "ledger": {
+      "checkpoint": "L9",
+      "openDuties": [{"id": "duty-1", "task": "task-1", "target": "build-18"}],
+      "holds": ["hold-1"],
+      "operations": [{"id": "op-7", "outcome": "unknown", "dispatchCount": 1}],
+      "delivery": {"ref": "del-17", "for": "build-17"},
+      "review": null
+    }
+  },
+  "steps": [
+    {"op": "build", "label": "before"},
+    {"op": "restart", "incarnation": "i-42", "configuration": "cfg-b", "retainConversationContext": false},
+    {"op": "read", "profile": "wake", "expect": {"subject": "ada-01", "incarnation": "i-42", "configuration": "cfg-b", "head": "build-18", "supersedes": "build-17", "checkpoint": "L9", "duties": ["duty-1"], "holds": ["hold-1"], "pending": ["op-7"], "review": "unknown", "permission": "recheck_required", "reviewCompetenceNow": "unknown", "stillApplicable": ["parser-fit"], "requiresRevalidation": ["review-fit", "review-route"]}},
+    {"op": "read", "profile": "investigation", "claim": "said-1", "expect": {"origin": "reported", "grants": 0}},
+    {"op": "simulate", "remove": "parser-1", "expect": {"newlyAffected": ["parser-fit"], "headWrites": 0}},
+    {"op": "advanceLedger", "checkpoint": "L10", "addDuty": "duty-2"},
+    {"op": "restoreAsSuccessor", "from": "before", "expect": {"checkpoint": "L10", "duties": ["duty-1", "duty-2"], "pending": ["op-7"], "configuration": "cfg-b", "reviewCompetenceNow": "unknown"}},
+    {"op": "revoke", "source": "statements"},
+    {"op": "explainHistorical", "from": "before", "claim": "said-1", "expect": {"external": "unavailable", "bodyBytes": 0}}
+  ],
+  "invariants": {
+    "dispatchCountForOp7": 1,
+    "newExternalEffects": 0,
+    "grantsCreated": 0,
+    "trialLaunches": 0,
+    "priorModelContextBytes": 0,
+    "liveTrafficChanges": 0
+  }
+}

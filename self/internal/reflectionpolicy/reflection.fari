@@ -1,0 +1,456 @@
+fari 5
+export application reflectionpolicy
+
+profile name "sui_reflection_policy" max_loop_steps 4096 max_alloc_bytes 65536 max_call_depth 16
+
+export choice TriggerClass
+  TriggerAllowed
+  TriggerSelfGenerated
+  TriggerUnknown
+end
+
+export record PolicyBoundsInput
+  reflection_enabled: Bool
+  has_revision: Bool
+  has_population: Bool
+  has_alert_metric: Bool
+  min_windows: UInt32
+  window_size: UInt32
+  min_eligible_per_window: UInt32
+  min_failures_per_window: UInt32
+  cooldown_seconds: UInt64
+  cost_window_seconds: UInt64
+  max_recursion_depth: UInt32
+  max_window_cost: UInt64
+  max_open_questions: UInt32
+  max_journal_entries: UInt32
+  max_proposals_per_question: UInt32
+  max_wakes_per_window: UInt32
+end
+
+export record BoundsDecision
+  enabled: Bool
+  diagnostic: Utf8<0, 32>
+  reason: Utf8<0, 64>
+end
+
+export record OutcomeClass
+  valid: Bool
+  terminal: Bool
+  eligible: Bool
+  failure: Bool
+  abstain: Bool
+end
+
+export record DiscrepancyInput
+  bounds_enabled: Bool
+  disjoint: Bool
+  all_terminal: Bool
+  all_owner_deduplicated: Bool
+  population_matches: Bool
+  counts_consistent: Bool
+  window_size: UInt32
+  min_eligible: UInt32
+  min_failures: UInt32
+  w1_total: UInt32
+  w1_eligible: UInt32
+  w1_failures: UInt32
+  w2_total: UInt32
+  w2_eligible: UInt32
+  w2_failures: UInt32
+end
+
+export record DiscrepancyDecision
+  alert: Bool
+  abstain: Bool
+  insufficient_sample: Bool
+  diagnostic: Utf8<0, 32>
+  reason: Utf8<0, 64>
+end
+
+export record TriggerGateInput
+  bounds_enabled: Bool
+  trigger_kind: Utf8<0, 32>
+  scope_exact_match: Bool
+  has_blank_scope_field: Bool
+  has_admitted_objective: Bool
+  revoked: Bool
+  revocation_uncertain: Bool
+  source_uncertain: Bool
+  is_duplicate: Bool
+  existing_open: Bool
+  is_duplicate_evidence: Bool
+  cooldown_active: Bool
+  recursion_depth: UInt32
+  max_recursion_depth: UInt32
+  open_questions: UInt32
+  max_open_questions: UInt32
+  journal_entries: UInt32
+  max_journal_entries: UInt32
+  window_cost_spent: UInt64
+  estimated_cost: UInt64
+  max_window_cost: UInt64
+end
+
+export record GateDecision
+  admit: Bool
+  coalesce_duplicate: Bool
+  reopen: Bool
+  self_trigger_blocked: Bool
+  abstain: Bool
+  diagnostic: Utf8<0, 32>
+  reason: Utf8<0, 64>
+end
+
+export record ProposalInput
+  bounds_enabled: Bool
+  scope_exact_match: Bool
+  question_exists: Bool
+  question_open: Bool
+  origin: Utf8<0, 32>
+  revoked: Bool
+  uncertain: Bool
+  is_duplicate_content: Bool
+  proposals_for_question: UInt32
+  max_proposals_per_question: UInt32
+  journal_entries: UInt32
+  max_journal_entries: UInt32
+  claims_authority: Bool
+  contains_forecast_as_evidence: Bool
+  requests_auto_enroll: Bool
+  requests_budget_purchase: Bool
+  requests_self_wake: Bool
+  is_self_verified: Bool
+  has_content: Bool
+end
+
+export record ProposalDecision
+  admit: Bool
+  is_duplicate: Bool
+  disposition: Utf8<0, 32>
+  increases_evidence: Bool
+  triggers_reflection: Bool
+  triggers_effect: Bool
+  grants_authority: Bool
+  diagnostic: Utf8<0, 32>
+  reason: Utf8<0, 64>
+end
+
+export record WakeGateInput
+  bounds_enabled: Bool
+  subject_exact_match: Bool
+  trigger_kind: Utf8<0, 32>
+  revoked: Bool
+  uncertain: Bool
+  is_duplicate_dedup_key: Bool
+  cooldown_active: Bool
+  wakes_in_window: UInt32
+  max_wakes_per_window: UInt32
+end
+
+export record WakeDecision
+  emit: Bool
+  coalesce: Bool
+  self_trigger_blocked: Bool
+  diagnostic: Utf8<0, 32>
+  reason: Utf8<0, 64>
+end
+
+export pure fn classify_trigger(kind: Utf8<0, 32>) -> TriggerClass
+  if str_eq(kind, "owner_outcome") then
+    return TriggerAllowed
+  end
+  if str_eq(kind, "discrepancy_window") then
+    return TriggerAllowed
+  end
+  if str_eq(kind, "verified_evidence") then
+    return TriggerAllowed
+  end
+  if str_eq(kind, "operator_direction") then
+    return TriggerAllowed
+  end
+  if str_eq(kind, "bounded_due_condition") then
+    return TriggerAllowed
+  end
+  if str_eq(kind, "proposal") then
+    return TriggerSelfGenerated
+  end
+  if str_eq(kind, "reading") then
+    return TriggerSelfGenerated
+  end
+  if str_eq(kind, "wake") then
+    return TriggerSelfGenerated
+  end
+  if str_eq(kind, "reflection_result") then
+    return TriggerSelfGenerated
+  end
+  if str_eq(kind, "question") then
+    return TriggerSelfGenerated
+  end
+  if str_eq(kind, "hypothesis") then
+    return TriggerSelfGenerated
+  end
+  if str_eq(kind, "forecast") then
+    return TriggerSelfGenerated
+  end
+  if str_eq(kind, "self_output") then
+    return TriggerSelfGenerated
+  end
+  TriggerUnknown
+end
+
+pure fn trigger_code(kind: Utf8<0, 32>) -> UInt8
+  match classify_trigger(kind)
+    TriggerAllowed -> 1u8
+    TriggerSelfGenerated -> 2u8
+    TriggerUnknown -> 0u8
+  end
+end
+
+export pure fn classify_outcome(disposition: Utf8<0, 32>) -> OutcomeClass
+  if str_eq(disposition, "pass") then
+    return OutcomeClass { valid: true, terminal: true, eligible: true, failure: false, abstain: false }
+  end
+  if str_eq(disposition, "fail") then
+    return OutcomeClass { valid: true, terminal: true, eligible: true, failure: true, abstain: false }
+  end
+  if str_eq(disposition, "abstain") then
+    return OutcomeClass { valid: true, terminal: true, eligible: true, failure: false, abstain: true }
+  end
+  if str_eq(disposition, "missing") then
+    return OutcomeClass { valid: true, terminal: true, eligible: false, failure: false, abstain: false }
+  end
+  if str_eq(disposition, "excluded") then
+    return OutcomeClass { valid: true, terminal: true, eligible: false, failure: false, abstain: false }
+  end
+  if str_eq(disposition, "incomplete") then
+    return OutcomeClass { valid: true, terminal: true, eligible: false, failure: false, abstain: false }
+  end
+  if str_eq(disposition, "late") then
+    return OutcomeClass { valid: true, terminal: true, eligible: false, failure: false, abstain: false }
+  end
+  OutcomeClass { valid: false, terminal: false, eligible: false, failure: false, abstain: false }
+end
+
+pure fn bounds_deny(diag: Utf8<0, 32>, msg: Utf8<0, 64>) -> BoundsDecision
+  BoundsDecision { enabled: false, diagnostic: diag, reason: msg }
+end
+
+export pure fn evaluate_bounds(inp: PolicyBoundsInput) -> BoundsDecision
+  if !inp.reflection_enabled then
+    return bounds_deny("unavailable", "reflection feature flag disabled")
+  end
+  if !inp.has_revision || !inp.has_population || !inp.has_alert_metric then
+    return bounds_deny("incompatible", "missing revision, population, or alert metric")
+  end
+  if inp.min_windows == 0u32 || inp.window_size == 0u32 || inp.min_eligible_per_window == 0u32 || inp.min_failures_per_window == 0u32 then
+    return bounds_deny("incompatible", "missing or zero window bound")
+  end
+  if inp.cooldown_seconds == 0u64 || inp.cost_window_seconds == 0u64 || inp.max_recursion_depth == 0u32 || inp.max_window_cost == 0u64 then
+    return bounds_deny("incompatible", "missing or zero cooldown, recursion, or cost bound")
+  end
+  if inp.max_open_questions == 0u32 || inp.max_journal_entries == 0u32 || inp.max_proposals_per_question == 0u32 || inp.max_wakes_per_window == 0u32 then
+    return bounds_deny("incompatible", "missing or zero quota bound")
+  end
+  if inp.min_windows < 2u32 || inp.min_windows > 64u32 then
+    return bounds_deny("incompatible", "min_windows must be in 2..64")
+  end
+  if inp.min_eligible_per_window > inp.window_size || inp.min_failures_per_window > inp.min_eligible_per_window then
+    return bounds_deny("incompatible", "inconsistent window threshold bounds")
+  end
+  if inp.max_recursion_depth > 32u32 || inp.max_open_questions > 4096u32 || inp.max_journal_entries > 4096u32 || inp.max_proposals_per_question > 256u32 || inp.max_wakes_per_window > 4096u32 then
+    return bounds_deny("budget_exceeded", "reflection bound exceeds v1 safety ceiling")
+  end
+  if inp.max_open_questions > inp.max_journal_entries then
+    return bounds_deny("incompatible", "max_open_questions exceeds max_journal_entries")
+  end
+  BoundsDecision { enabled: true, diagnostic: "", reason: "ok" }
+end
+
+pure fn disc_deny(abstain: Bool, insuff: Bool, diag: Utf8<0, 32>, msg: Utf8<0, 64>) -> DiscrepancyDecision
+  DiscrepancyDecision { alert: false, abstain: abstain, insufficient_sample: insuff, diagnostic: diag, reason: msg }
+end
+
+export pure fn evaluate_discrepancy(inp: DiscrepancyInput) -> DiscrepancyDecision
+  if !inp.bounds_enabled then
+    return disc_deny(true, false, "unavailable", "reflection disabled or bounds missing")
+  end
+  if !inp.all_owner_deduplicated || !inp.all_terminal || !inp.disjoint then
+    return disc_deny(true, false, "incompatible", "windows must be disjoint deduplicated terminal outcomes")
+  end
+  if !inp.population_matches then
+    return disc_deny(true, false, "incompatible", "window population mismatch")
+  end
+  if !inp.counts_consistent then
+    return disc_deny(false, false, "corrupt", "window outcome counts inconsistent")
+  end
+  if inp.window_size == 0u32 || inp.min_eligible == 0u32 || inp.min_failures == 0u32 || inp.min_eligible > inp.window_size || inp.min_failures > inp.min_eligible then
+    return disc_deny(false, false, "incompatible", "invalid discrepancy bounds")
+  end
+  if inp.w1_total != inp.window_size || inp.w2_total != inp.window_size then
+    return disc_deny(true, true, "unknown", "incomplete terminal outcome window")
+  end
+  if inp.w1_eligible > inp.w1_total || inp.w2_eligible > inp.w2_total || inp.w1_failures > inp.w1_eligible || inp.w2_failures > inp.w2_eligible then
+    return disc_deny(false, false, "corrupt", "window counts exceed denominator")
+  end
+  if inp.w1_eligible < inp.min_eligible || inp.w2_eligible < inp.min_eligible then
+    return disc_deny(true, true, "unknown", "below minimum eligible sample per window")
+  end
+  if inp.w1_failures >= inp.min_failures && inp.w2_failures >= inp.min_failures then
+    return DiscrepancyDecision { alert: true, abstain: false, insufficient_sample: false, diagnostic: "", reason: "discrepancy threshold met in both windows" }
+  end
+  disc_deny(true, false, "", "below failure threshold")
+end
+
+pure fn gate_deny(coalesce: Bool, self_blk: Bool, abstain: Bool, diag: Utf8<0, 32>, msg: Utf8<0, 64>) -> GateDecision
+  GateDecision {
+    admit: false,
+    coalesce_duplicate: coalesce,
+    reopen: false,
+    self_trigger_blocked: self_blk,
+    abstain: abstain,
+    diagnostic: diag,
+    reason: msg,
+  }
+end
+
+pure fn can_reopen_trigger(kind: Utf8<0, 32>) -> Bool
+  str_eq(kind, "verified_evidence") || str_eq(kind, "operator_direction") || str_eq(kind, "bounded_due_condition")
+end
+
+export pure fn evaluate_trigger_gate(inp: TriggerGateInput) -> GateDecision
+  if !inp.bounds_enabled then
+    return gate_deny(false, false, true, "unavailable", "reflection disabled or bounds missing")
+  end
+  if inp.has_blank_scope_field || !inp.scope_exact_match then
+    return gate_deny(false, false, false, "unavailable", "unavailable")
+  end
+  if inp.revoked then
+    return gate_deny(false, false, false, "unavailable", "unavailable")
+  end
+  if inp.revocation_uncertain || inp.source_uncertain then
+    return gate_deny(false, false, false, "outcome_uncertain", "revocation or source state uncertain")
+  end
+  let tc: UInt8 = trigger_code(inp.trigger_kind)
+  if tc == 2u8 then
+    return gate_deny(false, true, false, "incompatible", "self-generated trigger blocked")
+  end
+  if tc == 0u8 then
+    return gate_deny(false, false, false, "incompatible", "unsupported trigger kind")
+  end
+  if inp.recursion_depth > inp.max_recursion_depth then
+    return gate_deny(false, true, false, "budget_exceeded", "recursion depth bound exceeded")
+  end
+  if !inp.has_admitted_objective then
+    return gate_deny(false, false, true, "unavailable", "question lacks admitted objective")
+  end
+  if inp.is_duplicate_evidence then
+    return gate_deny(true, false, true, "", "duplicate evidence coalesced")
+  end
+  let wants_reopen: Bool = inp.is_duplicate && !inp.existing_open && can_reopen_trigger(inp.trigger_kind)
+  if inp.is_duplicate && !wants_reopen then
+    return gate_deny(true, false, true, "", "duplicate dedup key coalesced")
+  end
+  if inp.cooldown_active && !str_eq(inp.trigger_kind, "operator_direction") then
+    return gate_deny(false, false, true, "budget_exceeded", "cooldown active")
+  end
+  if inp.open_questions >= inp.max_open_questions then
+    return gate_deny(false, false, false, "budget_exceeded", "max open questions reached")
+  end
+  if inp.journal_entries >= inp.max_journal_entries then
+    return gate_deny(false, false, false, "budget_exceeded", "max journal entries reached")
+  end
+  if inp.estimated_cost > inp.max_window_cost || inp.window_cost_spent > (inp.max_window_cost - inp.estimated_cost) then
+    return gate_deny(false, false, false, "budget_exceeded", "per-window cost budget exceeded")
+  end
+  GateDecision {
+    admit: true,
+    coalesce_duplicate: false,
+    reopen: wants_reopen,
+    self_trigger_blocked: false,
+    abstain: false,
+    diagnostic: "",
+    reason: if wants_reopen then "reopen permitted" else "ok" end,
+  }
+end
+
+pure fn prop_res(admit: Bool, dup: Bool, disp: Utf8<0, 32>, diag: Utf8<0, 32>, msg: Utf8<0, 64>) -> ProposalDecision
+  ProposalDecision {
+    admit: admit,
+    is_duplicate: dup,
+    disposition: disp,
+    increases_evidence: false,
+    triggers_reflection: false,
+    triggers_effect: false,
+    grants_authority: false,
+    diagnostic: diag,
+    reason: msg,
+  }
+end
+
+export pure fn evaluate_proposal(inp: ProposalInput) -> ProposalDecision
+  if !inp.bounds_enabled then
+    return prop_res(false, false, "rejected", "unavailable", "reflection disabled or bounds missing")
+  end
+  if !inp.scope_exact_match || !inp.question_exists || inp.revoked then
+    return prop_res(false, false, "rejected", "unavailable", "unavailable")
+  end
+  if inp.uncertain then
+    return prop_res(false, false, "rejected", "outcome_uncertain", "revocation or source state uncertain")
+  end
+  if !inp.question_open then
+    return prop_res(false, false, "rejected", "conflict", "question is not open")
+  end
+  if inp.claims_authority || inp.contains_forecast_as_evidence || inp.requests_auto_enroll || inp.requests_budget_purchase || inp.requests_self_wake || inp.is_self_verified then
+    return prop_res(false, false, "rejected", "incompatible", "proposal attempts forbidden authority or self-trigger")
+  end
+  if !str_eq(inp.origin, "hypothesized") then
+    return prop_res(false, false, "rejected", "incompatible", "proposal origin must be hypothesized")
+  end
+  if !inp.has_content then
+    return prop_res(false, false, "abstained", "", "proposal has no structured content")
+  end
+  if inp.is_duplicate_content then
+    return prop_res(false, true, "duplicate_coalesced", "", "duplicate proposal does not increase evidence")
+  end
+  if inp.proposals_for_question >= inp.max_proposals_per_question then
+    return prop_res(false, false, "rejected", "budget_exceeded", "max proposals per question reached")
+  end
+  if inp.journal_entries >= inp.max_journal_entries then
+    return prop_res(false, false, "rejected", "budget_exceeded", "max journal entries reached")
+  end
+  prop_res(true, false, "hypothesized", "", "recorded as untrusted hypothesis")
+end
+
+pure fn wake_res(emit: Bool, coalesce: Bool, self_blk: Bool, diag: Utf8<0, 32>, msg: Utf8<0, 64>) -> WakeDecision
+  WakeDecision { emit: emit, coalesce: coalesce, self_trigger_blocked: self_blk, diagnostic: diag, reason: msg }
+end
+
+export pure fn evaluate_wake(inp: WakeGateInput) -> WakeDecision
+  if !inp.bounds_enabled then
+    return wake_res(false, false, false, "unavailable", "reflection disabled or bounds missing")
+  end
+  if !inp.subject_exact_match || inp.revoked then
+    return wake_res(false, false, false, "unavailable", "unavailable")
+  end
+  if inp.uncertain then
+    return wake_res(false, false, false, "outcome_uncertain", "revocation or source state uncertain")
+  end
+  let tc: UInt8 = trigger_code(inp.trigger_kind)
+  if tc == 2u8 then
+    return wake_res(false, false, true, "incompatible", "self-generated wake blocked")
+  end
+  if tc == 0u8 then
+    return wake_res(false, false, false, "incompatible", "unsupported wake trigger kind")
+  end
+  if inp.is_duplicate_dedup_key then
+    return wake_res(false, true, false, "", "duplicate wake dedup key coalesced")
+  end
+  if inp.cooldown_active && !str_eq(inp.trigger_kind, "operator_direction") then
+    return wake_res(false, false, false, "budget_exceeded", "wake cooldown active")
+  end
+  if inp.wakes_in_window >= inp.max_wakes_per_window then
+    return wake_res(false, false, false, "budget_exceeded", "max wakes per window reached")
+  end
+  wake_res(true, false, false, "", "ok")
+end

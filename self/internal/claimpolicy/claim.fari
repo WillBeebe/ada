@@ -1,0 +1,955 @@
+fari 5
+export application claimpolicy
+
+profile name "sui_claim_policy" max_loop_steps 4096 max_alloc_bytes 65536 max_call_depth 16
+
+export choice ProvenanceOrigin
+  OriginInvalid
+  OriginObserved
+  OriginReported
+  OriginInferred
+  OriginHypothesized
+end
+
+export choice ClaimFinding
+  FindingInvalid
+  FindingUnknown
+  FindingSupported
+  FindingVerified
+  FindingDisputed
+  FindingRefuted
+end
+
+export choice ClaimCurrency
+  CurrencyInvalid
+  CurrencyCurrent
+  CurrencyStale
+  CurrencySuperseded
+end
+
+export choice ClaimEdgeKind
+  EdgeInvalid
+  EdgeDependsOn
+  EdgeSupersedes
+  EdgeContradicts
+  EdgeDerivedFrom
+  EdgeMotivates
+end
+
+export record AxesDecision
+  valid: Bool
+  usable_for_support: Bool
+  requires_review: Bool
+  code: Utf8<0, 64>
+  reason: Utf8<0, 128>
+end
+
+export record EdgeClassDecision
+  valid: Bool
+  propagates_invalidation: Bool
+  enforces_acyclic: Bool
+  enforces_linear_chain: Bool
+  represents_contrary: Bool
+  taints_hypothesis: Bool
+  code: Utf8<0, 64>
+end
+
+export record EvidenceAdmissibilityInput
+  source_origin: Utf8<0, 32>
+  is_advisory: Bool
+  is_revoked: Bool
+  is_stale: Bool
+  is_self_support: Bool
+  has_hypothesis_ancestor: Bool
+  has_named_method: Bool
+  method_required: Bool
+  method_independent: Bool
+  scope_matches: Bool
+  predicate_admits_origin: Bool
+end
+
+export record EvidenceAdmissibilityDecision
+  admissible: Bool
+  counts_as_independent_support: Bool
+  counts_as_verification: Bool
+  counts_as_credible_contrary: Bool
+  must_remove: Bool
+  diagnostic: Utf8<0, 64>
+  reason: Utf8<0, 128>
+end
+
+export record ClaimStateInput
+  origin: Utf8<0, 32>
+  has_revoked_claim: Bool
+  has_revoked_sole_support: Bool
+  is_superseded: Bool
+  expired: Bool
+  config_changed: Bool
+  upstream_invalidated: Bool
+  has_hypothesis_ancestor: Bool
+  method_required: Bool
+  has_named_method: Bool
+  has_independent_verification: Bool
+  has_independent_support: Bool
+  has_credible_contrary: Bool
+  meets_rejection_rule: Bool
+  has_dependency_cycle: Bool
+  has_chain_defect: Bool
+  policy_revision_present: Bool
+  scope_valid: Bool
+end
+
+export record ClaimStateDecision
+  admitted: Bool
+  remove_completely: Bool
+  usable: Bool
+  origin: Utf8<0, 32>
+  finding: Utf8<0, 32>
+  currency: Utf8<0, 32>
+  diagnostic: Utf8<0, 64>
+  reason: Utf8<0, 128>
+end
+
+export record ChainIntegrityInput
+  has_cross_scope_edge: Bool
+  has_self_loop: Bool
+  has_duplicate_body_conflict: Bool
+  has_fork: Bool
+  has_supersedes_cycle: Bool
+  has_depends_on_cycle: Bool
+  has_missing_predecessor: Bool
+  has_pin_mismatch: Bool
+end
+
+export record ChainIntegrityDecision
+  valid: Bool
+  diagnostic: Utf8<0, 32>
+  conflict_kind: Utf8<0, 64>
+  reason: Utf8<0, 128>
+end
+
+export record ClaimTransitionInput
+  current_origin: Utf8<0, 32>
+  current_finding: Utf8<0, 32>
+  current_currency: Utf8<0, 32>
+  trigger: Utf8<0, 32>
+  has_named_method: Bool
+  method_independent: Bool
+  method_required: Bool
+  policy_revision_present: Bool
+  has_hypothesis_ancestor: Bool
+  is_advisory: Bool
+  meets_rejection_rule: Bool
+  has_remaining_support: Bool
+end
+
+export record ClaimTransitionDecision
+  allowed: Bool
+  remove_completely: Bool
+  next_origin: Utf8<0, 32>
+  next_finding: Utf8<0, 32>
+  next_currency: Utf8<0, 32>
+  usable: Bool
+  diagnostic: Utf8<0, 64>
+  reason: Utf8<0, 128>
+end
+
+export pure fn parse_origin(s: Utf8<0, 32>) -> ProvenanceOrigin
+  if str_eq(s, "observed") then
+    OriginObserved
+  else
+    if str_eq(s, "reported") then
+      OriginReported
+    else
+      if str_eq(s, "inferred") then
+        OriginInferred
+      else
+        if str_eq(s, "hypothesized") then OriginHypothesized else OriginInvalid end
+      end
+    end
+  end
+end
+
+export pure fn parse_finding(s: Utf8<0, 32>) -> ClaimFinding
+  if str_eq(s, "unknown") then
+    FindingUnknown
+  else
+    if str_eq(s, "supported") then
+      FindingSupported
+    else
+      if str_eq(s, "verified") then
+        FindingVerified
+      else
+        if str_eq(s, "disputed") then
+          FindingDisputed
+        else
+          if str_eq(s, "refuted") then FindingRefuted else FindingInvalid end
+        end
+      end
+    end
+  end
+end
+
+export pure fn parse_currency(s: Utf8<0, 32>) -> ClaimCurrency
+  if str_eq(s, "current") then
+    CurrencyCurrent
+  else
+    if str_eq(s, "stale") then
+      CurrencyStale
+    else
+      if str_eq(s, "superseded") then CurrencySuperseded else CurrencyInvalid end
+    end
+  end
+end
+
+export pure fn parse_edge_kind(s: Utf8<0, 32>) -> ClaimEdgeKind
+  if str_eq(s, "dependsOn") then
+    EdgeDependsOn
+  else
+    if str_eq(s, "supersedes") then
+      EdgeSupersedes
+    else
+      if str_eq(s, "contradicts") then
+        EdgeContradicts
+      else
+        if str_eq(s, "derivedFrom") then
+          EdgeDerivedFrom
+        else
+          if str_eq(s, "motivates") then EdgeMotivates else EdgeInvalid end
+        end
+      end
+    end
+  end
+end
+
+pure fn finding_is_positive(f: ClaimFinding) -> Bool
+  match f
+    FindingSupported -> true
+    FindingVerified -> true
+    FindingUnknown -> false
+    FindingDisputed -> false
+    FindingRefuted -> false
+    FindingInvalid -> false
+  end
+end
+
+export pure fn validate_axes(origin: Utf8<0, 32>, finding: Utf8<0, 32>, currency: Utf8<0, 32>) -> AxesDecision
+  let o: ProvenanceOrigin = parse_origin(origin)
+  if o == OriginInvalid then
+    return AxesDecision {
+      valid: false,
+      usable_for_support: false,
+      requires_review: true,
+      code: "invalid_origin",
+      reason: "unknown provenance origin",
+    }
+  end
+  let f: ClaimFinding = parse_finding(finding)
+  if f == FindingInvalid then
+    return AxesDecision {
+      valid: false,
+      usable_for_support: false,
+      requires_review: true,
+      code: "invalid_finding",
+      reason: "unknown claim finding",
+    }
+  end
+  let c: ClaimCurrency = parse_currency(currency)
+  if c == CurrencyInvalid then
+    return AxesDecision {
+      valid: false,
+      usable_for_support: false,
+      requires_review: true,
+      code: "invalid_currency",
+      reason: "unknown claim currency",
+    }
+  end
+  if o == OriginHypothesized && finding_is_positive(f) then
+    return AxesDecision {
+      valid: false,
+      usable_for_support: false,
+      requires_review: true,
+      code: "hypothesis_cannot_be_verified",
+      reason: "hypothesized claim cannot be supported or verified without independent promotion",
+    }
+  end
+  if o == OriginReported && f == FindingVerified then
+    return AxesDecision {
+      valid: false,
+      usable_for_support: false,
+      requires_review: true,
+      code: "utterance_cannot_be_verified",
+      reason: "reported utterance cannot be verified without an independent method",
+    }
+  end
+  let usable: Bool = c == CurrencyCurrent && finding_is_positive(f) && o != OriginHypothesized
+  let review: Bool = !usable
+  AxesDecision {
+    valid: true,
+    usable_for_support: usable,
+    requires_review: review,
+    code: "ok",
+    reason: "valid claim axes",
+  }
+end
+
+export pure fn classify_edge_kind(kind: Utf8<0, 32>) -> EdgeClassDecision
+  let k: ClaimEdgeKind = parse_edge_kind(kind)
+  match k
+    EdgeDependsOn -> EdgeClassDecision {
+      valid: true,
+      propagates_invalidation: true,
+      enforces_acyclic: true,
+      enforces_linear_chain: false,
+      represents_contrary: false,
+      taints_hypothesis: true,
+      code: "depends_on",
+    }
+    EdgeDerivedFrom -> EdgeClassDecision {
+      valid: true,
+      propagates_invalidation: true,
+      enforces_acyclic: true,
+      enforces_linear_chain: false,
+      represents_contrary: false,
+      taints_hypothesis: true,
+      code: "derived_from",
+    }
+    EdgeSupersedes -> EdgeClassDecision {
+      valid: true,
+      propagates_invalidation: true,
+      enforces_acyclic: true,
+      enforces_linear_chain: true,
+      represents_contrary: false,
+      taints_hypothesis: false,
+      code: "supersedes",
+    }
+    EdgeContradicts -> EdgeClassDecision {
+      valid: true,
+      propagates_invalidation: false,
+      enforces_acyclic: false,
+      enforces_linear_chain: false,
+      represents_contrary: true,
+      taints_hypothesis: false,
+      code: "contradicts",
+    }
+    EdgeMotivates -> EdgeClassDecision {
+      valid: true,
+      propagates_invalidation: false,
+      enforces_acyclic: false,
+      enforces_linear_chain: false,
+      represents_contrary: false,
+      taints_hypothesis: false,
+      code: "motivates",
+    }
+    EdgeInvalid -> EdgeClassDecision {
+      valid: false,
+      propagates_invalidation: false,
+      enforces_acyclic: false,
+      enforces_linear_chain: false,
+      represents_contrary: false,
+      taints_hypothesis: false,
+      code: "invalid_edge_kind",
+    }
+  end
+end
+
+export pure fn evaluate_evidence(inp: EvidenceAdmissibilityInput) -> EvidenceAdmissibilityDecision
+  if inp.is_revoked then
+    return EvidenceAdmissibilityDecision {
+      admissible: false,
+      counts_as_independent_support: false,
+      counts_as_verification: false,
+      counts_as_credible_contrary: false,
+      must_remove: true,
+      diagnostic: "revoked",
+      reason: "revoked evidence must be completely removed",
+    }
+  end
+  let origin: ProvenanceOrigin = parse_origin(inp.source_origin)
+  if origin == OriginInvalid then
+    return EvidenceAdmissibilityDecision {
+      admissible: false,
+      counts_as_independent_support: false,
+      counts_as_verification: false,
+      counts_as_credible_contrary: false,
+      must_remove: false,
+      diagnostic: "invalid_origin",
+      reason: "unknown evidence provenance origin",
+    }
+  end
+  if !inp.scope_matches then
+    return EvidenceAdmissibilityDecision {
+      admissible: false,
+      counts_as_independent_support: false,
+      counts_as_verification: false,
+      counts_as_credible_contrary: false,
+      must_remove: false,
+      diagnostic: "scope_mismatch",
+      reason: "evidence scope does not match target claim scope",
+    }
+  end
+  if inp.is_advisory then
+    return EvidenceAdmissibilityDecision {
+      admissible: false,
+      counts_as_independent_support: false,
+      counts_as_verification: false,
+      counts_as_credible_contrary: false,
+      must_remove: false,
+      diagnostic: "advisory_not_evidence",
+      reason: "advisory output is never admissible as evidence",
+    }
+  end
+  if inp.is_self_support then
+    return EvidenceAdmissibilityDecision {
+      admissible: false,
+      counts_as_independent_support: false,
+      counts_as_verification: false,
+      counts_as_credible_contrary: false,
+      must_remove: false,
+      diagnostic: "self_support_forbidden",
+      reason: "claim cannot serve as its own independent support",
+    }
+  end
+  if origin == OriginHypothesized || inp.has_hypothesis_ancestor then
+    return EvidenceAdmissibilityDecision {
+      admissible: false,
+      counts_as_independent_support: false,
+      counts_as_verification: false,
+      counts_as_credible_contrary: false,
+      must_remove: false,
+      diagnostic: "hypothesis_excluded",
+      reason: "hypotheses and their descendants never count as independent support",
+    }
+  end
+  if inp.is_stale then
+    return EvidenceAdmissibilityDecision {
+      admissible: false,
+      counts_as_independent_support: false,
+      counts_as_verification: false,
+      counts_as_credible_contrary: false,
+      must_remove: false,
+      diagnostic: "stale_support",
+      reason: "stale receipt or expired evidence cannot support or verify a claim",
+    }
+  end
+  if !inp.predicate_admits_origin then
+    return EvidenceAdmissibilityDecision {
+      admissible: false,
+      counts_as_independent_support: false,
+      counts_as_verification: false,
+      counts_as_credible_contrary: false,
+      must_remove: false,
+      diagnostic: "origin_not_admitted",
+      reason: "predicate does not admit this provenance origin",
+    }
+  end
+  if origin == OriginReported then
+    if inp.method_required then
+      return EvidenceAdmissibilityDecision {
+        admissible: false,
+        counts_as_independent_support: false,
+        counts_as_verification: false,
+        counts_as_credible_contrary: false,
+        must_remove: false,
+        diagnostic: "utterance_not_verification",
+        reason: "reported utterance does not satisfy independent method requirement",
+      }
+    end
+    return EvidenceAdmissibilityDecision {
+      admissible: true,
+      counts_as_independent_support: true,
+      counts_as_verification: false,
+      counts_as_credible_contrary: true,
+      must_remove: false,
+      diagnostic: "",
+      reason: "reported evidence admitted as non-verified support",
+    }
+  end
+  if inp.method_required && (!inp.has_named_method || !inp.method_independent) then
+    return EvidenceAdmissibilityDecision {
+      admissible: false,
+      counts_as_independent_support: false,
+      counts_as_verification: false,
+      counts_as_credible_contrary: false,
+      must_remove: false,
+      diagnostic: "method_required",
+      reason: "predicate requires an independent named verification method",
+    }
+  end
+  let verified: Bool = inp.has_named_method && inp.method_independent
+  EvidenceAdmissibilityDecision {
+    admissible: true,
+    counts_as_independent_support: true,
+    counts_as_verification: verified,
+    counts_as_credible_contrary: true,
+    must_remove: false,
+    diagnostic: "",
+    reason: "admissible independent evidence",
+  }
+end
+
+export pure fn evaluate_chain_integrity(inp: ChainIntegrityInput) -> ChainIntegrityDecision
+  if inp.has_cross_scope_edge then
+    return ChainIntegrityDecision {
+      valid: false,
+      diagnostic: "conflict",
+      conflict_kind: "cross_scope_edge",
+      reason: "edge crosses subject or partition scope boundary",
+    }
+  end
+  if inp.has_self_loop then
+    return ChainIntegrityDecision {
+      valid: false,
+      diagnostic: "conflict",
+      conflict_kind: "self_loop",
+      reason: "claim edge cannot reference itself",
+    }
+  end
+  if inp.has_duplicate_body_conflict then
+    return ChainIntegrityDecision {
+      valid: false,
+      diagnostic: "conflict",
+      conflict_kind: "duplicate_revision_conflict",
+      reason: "duplicate claim id and revision with conflicting body",
+    }
+  end
+  if inp.has_fork then
+    return ChainIntegrityDecision {
+      valid: false,
+      diagnostic: "conflict",
+      conflict_kind: "correction_fork",
+      reason: "non-linear supersedes correction chain fork detected",
+    }
+  end
+  if inp.has_supersedes_cycle then
+    return ChainIntegrityDecision {
+      valid: false,
+      diagnostic: "conflict",
+      conflict_kind: "supersedes_cycle",
+      reason: "cycle detected in supersedes correction chain",
+    }
+  end
+  if inp.has_depends_on_cycle then
+    return ChainIntegrityDecision {
+      valid: false,
+      diagnostic: "conflict",
+      conflict_kind: "depends_on_cycle",
+      reason: "cycle detected in dependsOn evaluation graph",
+    }
+  end
+  if inp.has_pin_mismatch then
+    return ChainIntegrityDecision {
+      valid: false,
+      diagnostic: "pin_changed",
+      conflict_kind: "pin_mismatch",
+      reason: "pinned dependency or predecessor digest mismatch",
+    }
+  end
+  if inp.has_missing_predecessor then
+    return ChainIntegrityDecision {
+      valid: false,
+      diagnostic: "incomplete_history",
+      conflict_kind: "missing_predecessor",
+      reason: "supersedes references a missing predecessor revision",
+    }
+  end
+  ChainIntegrityDecision {
+    valid: true,
+    diagnostic: "",
+    conflict_kind: "",
+    reason: "linear chains and acyclic dependencies verified",
+  }
+end
+
+export pure fn evaluate_claim_state(inp: ClaimStateInput) -> ClaimStateDecision
+  if inp.has_revoked_claim || inp.has_revoked_sole_support then
+    return ClaimStateDecision {
+      admitted: false,
+      remove_completely: true,
+      usable: false,
+      origin: "",
+      finding: "",
+      currency: "",
+      diagnostic: "revoked",
+      reason: "revoked claim or sole support must be completely omitted",
+    }
+  end
+  if !inp.scope_valid then
+    return ClaimStateDecision {
+      admitted: false,
+      remove_completely: false,
+      usable: false,
+      origin: "",
+      finding: "unknown",
+      currency: "stale",
+      diagnostic: "conflict",
+      reason: "claim subject or scope does not match partition",
+    }
+  end
+  let origin: ProvenanceOrigin = parse_origin(inp.origin)
+  if origin == OriginInvalid then
+    return ClaimStateDecision {
+      admitted: false,
+      remove_completely: false,
+      usable: false,
+      origin: "",
+      finding: "unknown",
+      currency: "stale",
+      diagnostic: "incompatible",
+      reason: "unknown claim provenance origin",
+    }
+  end
+  if inp.has_chain_defect || inp.has_dependency_cycle then
+    return ClaimStateDecision {
+      admitted: false,
+      remove_completely: false,
+      usable: false,
+      origin: inp.origin,
+      finding: "unknown",
+      currency: "stale",
+      diagnostic: "conflict",
+      reason: "claim withheld due to chain or dependency graph defect",
+    }
+  end
+  let currency: Utf8<0, 32> = if inp.is_superseded then
+    "superseded"
+  else
+    if inp.expired || inp.config_changed || inp.upstream_invalidated then
+      "stale"
+    else
+      "current"
+    end
+  end
+  let finding: Utf8<0, 32> = if inp.has_credible_contrary && inp.meets_rejection_rule then
+    "refuted"
+  else
+    if inp.has_credible_contrary then
+      "disputed"
+    else
+      if origin == OriginHypothesized || inp.has_hypothesis_ancestor then
+        "unknown"
+      else
+        if origin == OriginReported then
+          if !inp.method_required && inp.has_independent_support then "supported" else "unknown" end
+        else
+          if origin == OriginInferred then
+            if !inp.policy_revision_present || inp.upstream_invalidated then
+              "unknown"
+            else
+              if inp.has_independent_verification && inp.has_named_method then
+                "verified"
+              else
+                if inp.has_independent_support then "supported" else "unknown" end
+              end
+            end
+          else
+            if inp.has_independent_verification && inp.has_named_method then
+              "verified"
+            else
+              if inp.has_independent_support && (!inp.method_required || inp.has_named_method) then
+                "supported"
+              else
+                "unknown"
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  let usable: Bool = str_eq(currency, "current") && (str_eq(finding, "supported") || str_eq(finding, "verified")) && origin != OriginHypothesized && !inp.has_hypothesis_ancestor
+  ClaimStateDecision {
+    admitted: true,
+    remove_completely: false,
+    usable: usable,
+    origin: inp.origin,
+    finding: finding,
+    currency: currency,
+    diagnostic: "",
+    reason: "evaluated claim state across origin, finding, and currency axes",
+  }
+end
+
+export pure fn evaluate_claim_transition(inp: ClaimTransitionInput) -> ClaimTransitionDecision
+  if str_eq(inp.trigger, "revocation") then
+    if !inp.has_remaining_support then
+      return ClaimTransitionDecision {
+        allowed: true,
+        remove_completely: true,
+        next_origin: "",
+        next_finding: "",
+        next_currency: "",
+        usable: false,
+        diagnostic: "revoked",
+        reason: "revoked evidence removed completely without existence status",
+      }
+    end
+    let rem_axes: AxesDecision = validate_axes(inp.current_origin, inp.current_finding, inp.current_currency)
+    if !rem_axes.valid then
+      return ClaimTransitionDecision {
+        allowed: false,
+        remove_completely: false,
+        next_origin: inp.current_origin,
+        next_finding: "unknown",
+        next_currency: "stale",
+        usable: false,
+        diagnostic: "incompatible",
+        reason: "invalid current axes during partial revocation",
+      }
+    end
+    return ClaimTransitionDecision {
+      allowed: true,
+      remove_completely: false,
+      next_origin: inp.current_origin,
+      next_finding: inp.current_finding,
+      next_currency: "stale",
+      usable: false,
+      diagnostic: "",
+      reason: "partial revocation suppresses claim until revalidated on surviving evidence",
+    }
+  end
+  if str_eq(inp.trigger, "speaker_assertion") then
+    let next_f: Utf8<0, 32> = if !inp.method_required && !inp.is_advisory && !inp.has_hypothesis_ancestor then "supported" else "unknown" end
+    let next_u: Bool = str_eq(next_f, "supported")
+    return ClaimTransitionDecision {
+      allowed: true,
+      remove_completely: false,
+      next_origin: "reported",
+      next_finding: next_f,
+      next_currency: "current",
+      usable: next_u,
+      diagnostic: "",
+      reason: "speaker assertion is reported and never verified by utterance alone",
+    }
+  end
+  if str_eq(inp.trigger, "model_proposal") then
+    return ClaimTransitionDecision {
+      allowed: true,
+      remove_completely: false,
+      next_origin: "hypothesized",
+      next_finding: "unknown",
+      next_currency: "current",
+      usable: false,
+      diagnostic: "",
+      reason: "model proposal stays hypothesized and unknown",
+    }
+  end
+  if str_eq(inp.trigger, "deterministic_derivation") then
+    if !inp.policy_revision_present then
+      return ClaimTransitionDecision {
+        allowed: false,
+        remove_completely: false,
+        next_origin: "inferred",
+        next_finding: "unknown",
+        next_currency: "stale",
+        usable: false,
+        diagnostic: "incomplete_history",
+        reason: "deterministic derivation requires pinned policy revision",
+      }
+    end
+    if inp.has_hypothesis_ancestor || inp.is_advisory then
+      return ClaimTransitionDecision {
+        allowed: true,
+        remove_completely: false,
+        next_origin: "inferred",
+        next_finding: "unknown",
+        next_currency: "current",
+        usable: false,
+        diagnostic: "hypothesis_excluded",
+        reason: "derivation from hypothesis or advisory cannot become supported or verified",
+      }
+    end
+    let f: Utf8<0, 32> = if inp.has_named_method && inp.method_independent then "verified" else "supported" end
+    return ClaimTransitionDecision {
+      allowed: true,
+      remove_completely: false,
+      next_origin: "inferred",
+      next_finding: f,
+      next_currency: "current",
+      usable: true,
+      diagnostic: "",
+      reason: "deterministic derivation linked to dependencies and policy revision",
+    }
+  end
+  let cur_axes: AxesDecision = validate_axes(inp.current_origin, inp.current_finding, inp.current_currency)
+  if !cur_axes.valid then
+    return ClaimTransitionDecision {
+      allowed: false,
+      remove_completely: false,
+      next_origin: inp.current_origin,
+      next_finding: "unknown",
+      next_currency: "stale",
+      usable: false,
+      diagnostic: "incompatible",
+      reason: "cannot transition from invalid claim axes",
+    }
+  end
+  if str_eq(inp.trigger, "independent_evidence") then
+    if inp.is_advisory then
+      return ClaimTransitionDecision {
+        allowed: false,
+        remove_completely: false,
+        next_origin: inp.current_origin,
+        next_finding: inp.current_finding,
+        next_currency: inp.current_currency,
+        usable: cur_axes.usable_for_support,
+        diagnostic: "advisory_not_evidence",
+        reason: "advisory signal cannot support or verify a claim",
+      }
+    end
+    if inp.has_hypothesis_ancestor || str_eq(inp.current_origin, "hypothesized") then
+      return ClaimTransitionDecision {
+        allowed: false,
+        remove_completely: false,
+        next_origin: inp.current_origin,
+        next_finding: "unknown",
+        next_currency: inp.current_currency,
+        usable: false,
+        diagnostic: "hypothesis_excluded",
+        reason: "hypothesis requires new observed revision rather than in-place verification",
+      }
+    end
+    if str_eq(inp.current_origin, "reported") then
+      return ClaimTransitionDecision {
+        allowed: false,
+        remove_completely: false,
+        next_origin: inp.current_origin,
+        next_finding: inp.current_finding,
+        next_currency: inp.current_currency,
+        usable: cur_axes.usable_for_support,
+        diagnostic: "utterance_not_verification",
+        reason: "reported origin requires new observed or inferred revision for verification",
+      }
+    end
+    if inp.method_required && (!inp.has_named_method || !inp.method_independent) then
+      return ClaimTransitionDecision {
+        allowed: false,
+        remove_completely: false,
+        next_origin: inp.current_origin,
+        next_finding: inp.current_finding,
+        next_currency: inp.current_currency,
+        usable: cur_axes.usable_for_support,
+        diagnostic: "method_required",
+        reason: "independent named method required for support or verification",
+      }
+    end
+    if str_eq(inp.current_finding, "disputed") || str_eq(inp.current_finding, "refuted") then
+      return ClaimTransitionDecision {
+        allowed: false,
+        remove_completely: false,
+        next_origin: inp.current_origin,
+        next_finding: inp.current_finding,
+        next_currency: inp.current_currency,
+        usable: false,
+        diagnostic: "conflict",
+        reason: "disputed or refuted claim cannot be overwritten by last-write-wins",
+      }
+    end
+    let nf: Utf8<0, 32> = if inp.has_named_method && inp.method_independent then "verified" else "supported" end
+    return ClaimTransitionDecision {
+      allowed: true,
+      remove_completely: false,
+      next_origin: inp.current_origin,
+      next_finding: nf,
+      next_currency: inp.current_currency,
+      usable: str_eq(inp.current_currency, "current"),
+      diagnostic: "",
+      reason: "independent evidence under named method accepted",
+    }
+  end
+  if str_eq(inp.trigger, "contrary_evidence") then
+    if inp.is_advisory || inp.has_hypothesis_ancestor then
+      return ClaimTransitionDecision {
+        allowed: false,
+        remove_completely: false,
+        next_origin: inp.current_origin,
+        next_finding: inp.current_finding,
+        next_currency: inp.current_currency,
+        usable: cur_axes.usable_for_support,
+        diagnostic: "advisory_not_evidence",
+        reason: "non-credible advisory or hypothesis does not dispute claim",
+      }
+    end
+    if str_eq(inp.current_finding, "refuted") then
+      return ClaimTransitionDecision {
+        allowed: true,
+        remove_completely: false,
+        next_origin: inp.current_origin,
+        next_finding: "refuted",
+        next_currency: inp.current_currency,
+        usable: false,
+        diagnostic: "",
+        reason: "already refuted claim remains refuted",
+      }
+    end
+    return ClaimTransitionDecision {
+      allowed: true,
+      remove_completely: false,
+      next_origin: inp.current_origin,
+      next_finding: "disputed",
+      next_currency: inp.current_currency,
+      usable: false,
+      diagnostic: "",
+      reason: "unresolved credible contrary evidence marks claim disputed",
+    }
+  end
+  if str_eq(inp.trigger, "refutation") then
+    if inp.is_advisory || inp.has_hypothesis_ancestor || !inp.meets_rejection_rule then
+      return ClaimTransitionDecision {
+        allowed: false,
+        remove_completely: false,
+        next_origin: inp.current_origin,
+        next_finding: inp.current_finding,
+        next_currency: inp.current_currency,
+        usable: cur_axes.usable_for_support,
+        diagnostic: "conflict",
+        reason: "refutation requires credible counterevidence meeting predicate rejection rule",
+      }
+    end
+    return ClaimTransitionDecision {
+      allowed: true,
+      remove_completely: false,
+      next_origin: inp.current_origin,
+      next_finding: "refuted",
+      next_currency: inp.current_currency,
+      usable: false,
+      diagnostic: "",
+      reason: "counterevidence meets predicate rejection rule",
+    }
+  end
+  if str_eq(inp.trigger, "support_expiry") || str_eq(inp.trigger, "config_change") then
+    let next_curr: Utf8<0, 32> = if str_eq(inp.current_currency, "superseded") then "superseded" else "stale" end
+    return ClaimTransitionDecision {
+      allowed: true,
+      remove_completely: false,
+      next_origin: inp.current_origin,
+      next_finding: inp.current_finding,
+      next_currency: next_curr,
+      usable: false,
+      diagnostic: "",
+      reason: "support expiry or config change immediately marks claim stale",
+    }
+  end
+  if str_eq(inp.trigger, "correction") then
+    return ClaimTransitionDecision {
+      allowed: true,
+      remove_completely: false,
+      next_origin: inp.current_origin,
+      next_finding: inp.current_finding,
+      next_currency: "superseded",
+      usable: false,
+      diagnostic: "",
+      reason: "superseded by linear successor revision",
+    }
+  end
+  ClaimTransitionDecision {
+    allowed: false,
+    remove_completely: false,
+    next_origin: inp.current_origin,
+    next_finding: inp.current_finding,
+    next_currency: inp.current_currency,
+    usable: false,
+    diagnostic: "incompatible",
+    reason: "unknown claim transition trigger",
+  }
+end

@@ -1,0 +1,856 @@
+fari 5
+export application capabilitypolicy
+
+profile name "sui_capability_policy" max_loop_steps 4096 max_alloc_bytes 65536 max_call_depth 16
+
+export choice AvailabilityState
+  AvailUnknown
+  AvailAvailable
+  AvailDegraded
+  AvailUnavailable
+end
+
+export choice CompetenceState
+  CompUnknown
+  CompMeasured
+  CompLimited
+  CompFailing
+  CompAbstaining
+end
+
+export choice AffordabilityState
+  AffordUnknown
+  AffordAffordable
+  AffordUnaffordable
+end
+
+export choice FitState
+  FitUnknown
+  FitAppropriate
+  FitConditional
+  FitInappropriate
+end
+
+export record AvailabilityInput
+  source_available: Bool
+  inventory_present: Bool
+  degraded: Bool
+  cordoned: Bool
+  has_capacity_obs: Bool
+  zero_capacity: Bool
+  expired: Bool
+  revoked: Bool
+end
+
+export record AvailabilityDecision
+  availability: Utf8<0, 32>
+  is_available: Bool
+  measured_zero: Bool
+  missing_not_zero: Bool
+  requires_refresh: Bool
+  diagnostic: Utf8<0, 64>
+  reason: Utf8<0, 128>
+end
+
+export record PermissionInput
+  claimed_permission: Utf8<0, 32>
+  has_host_receipt: Bool
+  is_adoption_receipt: Bool
+  is_proposal: Bool
+  is_forecast: Bool
+  is_stale_receipt: Bool
+end
+
+export record PermissionDecision
+  permission: Utf8<0, 32>
+  is_reusable_grant: Bool
+  requires_owner_check: Bool
+  admissible_as_credential: Bool
+  rejected_grant_claim: Bool
+  diagnostic: Utf8<0, 64>
+  reason: Utf8<0, 128>
+end
+
+export record AffordabilityInput
+  source_available: Bool
+  has_cost_obs: Bool
+  has_budget_obs: Bool
+  expired: Bool
+  revoked: Bool
+  unlimited_budget: Bool
+  zero_remaining_budget: Bool
+  cost_within_budget: Bool
+end
+
+export record AffordabilityDecision
+  affordability: Utf8<0, 32>
+  within_budget: Bool
+  measured_zero_budget: Bool
+  missing_not_zero: Bool
+  requires_refresh: Bool
+  diagnostic: Utf8<0, 64>
+  reason: Utf8<0, 128>
+end
+
+export record FitInput
+  has_fit_obs: Bool
+  expired: Bool
+  revoked: Bool
+  compatible: Bool
+  explicitly_inappropriate: Bool
+  appropriate: Bool
+  has_limitations: Bool
+  has_fallbacks: Bool
+end
+
+export record FitDecision
+  fit: Utf8<0, 32>
+  appropriate_for_use: Bool
+  is_advice_only: Bool
+  collapses_dimensions: Bool
+  requires_refresh: Bool
+  diagnostic: Utf8<0, 64>
+  reason: Utf8<0, 128>
+end
+
+export record DimensionCompatInput
+  dimension_name: Utf8<0, 32>
+  recorded_value: Utf8<0, 128>
+  candidate_value: Utf8<0, 128>
+  explicitly_irrelevant: Bool
+  method_allows_irrelevant: Bool
+end
+
+export record DimensionCompatDecision
+  compatible: Bool
+  exact_match: Bool
+  irrelevant_bypass: Bool
+  unspecified_blocked: Bool
+  requires_revalidation: Bool
+  diagnostic: Utf8<0, 64>
+  reason: Utf8<0, 128>
+end
+
+export record CompatibilityMaskInput
+  capability_compatible: Bool
+  workload_compatible: Bool
+  model_compatible: Bool
+  policy_compatible: Bool
+  tool_compatible: Bool
+  environment_compatible: Bool
+  method_compatible: Bool
+  population_compatible: Bool
+  any_unspecified: Bool
+  explicit_transfer_verified: Bool
+  has_prior_evidence: Bool
+  expired: Bool
+  revoked: Bool
+end
+
+export record CompatibilityMaskDecision
+  compatible: Bool
+  still_applicable: Bool
+  requires_revalidation: Bool
+  historical_preserved: Bool
+  transfer_denied: Bool
+  status: Utf8<0, 32>
+  diagnostic: Utf8<0, 64>
+  reason: Utf8<0, 128>
+end
+
+export record CompetenceEvalInput
+  has_evidence: Bool
+  revoked: Bool
+  expired: Bool
+  compatible: Bool
+  counts_consistent: Bool
+  overlapping_cohort: Bool
+  lacks_stable_identity: Bool
+  has_blocking_limitation: Bool
+  eligible: UInt64
+  pass_count: UInt64
+  fail_count: UInt64
+  abstain_count: UInt64
+end
+
+export record CompetenceEvalDecision
+  valid: Bool
+  competence: Utf8<0, 32>
+  zero_denominator: Bool
+  rate_measurable: Bool
+  requires_revalidation: Bool
+  must_omit: Bool
+  reject_input: Bool
+  coverage_warning: Bool
+  collapses_eligibility_scalar: Bool
+  diagnostic: Utf8<0, 64>
+  reason: Utf8<0, 128>
+end
+
+export record FiveDimensionsInput
+  availability: Utf8<0, 32>
+  claimed_permission: Utf8<0, 32>
+  competence: Utf8<0, 32>
+  affordability: Utf8<0, 32>
+  fit: Utf8<0, 32>
+end
+
+export record FiveDimensionsDecision
+  valid: Bool
+  availability: Utf8<0, 32>
+  permission: Utf8<0, 32>
+  competence: Utf8<0, 32>
+  affordability: Utf8<0, 32>
+  fit: Utf8<0, 32>
+  collapses_dimensions: Bool
+  diagnostic: Utf8<0, 64>
+  reason: Utf8<0, 128>
+end
+
+export record CapabilityAuthorityDecision
+  becomes_grant: Bool
+  becomes_runtime_policy: Bool
+  becomes_verified_outcome: Bool
+  proves_superiority: Bool
+  permission: Utf8<0, 32>
+  requires_owner_check: Bool
+  code: Utf8<0, 64>
+  reason: Utf8<0, 128>
+end
+
+export pure fn classify_availability(inp: AvailabilityInput) -> AvailabilityDecision
+  if inp.revoked then
+    return AvailabilityDecision {
+      availability: "unknown",
+      is_available: false,
+      measured_zero: false,
+      missing_not_zero: true,
+      requires_refresh: true,
+      diagnostic: "revoked",
+      reason: "revoked inventory observation cannot establish availability",
+    }
+  end
+  if !inp.source_available || !inp.inventory_present || !inp.has_capacity_obs then
+    return AvailabilityDecision {
+      availability: "unknown",
+      is_available: false,
+      measured_zero: false,
+      missing_not_zero: true,
+      requires_refresh: true,
+      diagnostic: "unavailable",
+      reason: "missing availability observation differs from measured zero",
+    }
+  end
+  if inp.expired then
+    return AvailabilityDecision {
+      availability: "unknown",
+      is_available: false,
+      measured_zero: false,
+      missing_not_zero: true,
+      requires_refresh: true,
+      diagnostic: "pin_changed",
+      reason: "availability observation expired past evaluation boundary",
+    }
+  end
+  if inp.cordoned || inp.zero_capacity then
+    return AvailabilityDecision {
+      availability: "unavailable",
+      is_available: false,
+      measured_zero: inp.zero_capacity,
+      missing_not_zero: false,
+      requires_refresh: false,
+      diagnostic: "unavailable",
+      reason: "host inventory reports cordoned or zero available capacity",
+    }
+  end
+  if inp.degraded then
+    return AvailabilityDecision {
+      availability: "degraded",
+      is_available: true,
+      measured_zero: false,
+      missing_not_zero: false,
+      requires_refresh: false,
+      diagnostic: "ok",
+      reason: "capability available in degraded mode",
+    }
+  end
+  AvailabilityDecision {
+    availability: "available",
+    is_available: true,
+    measured_zero: false,
+    missing_not_zero: false,
+    requires_refresh: false,
+    diagnostic: "ok",
+    reason: "unexpired host observation reports capacity available",
+  }
+end
+
+export pure fn classify_permission(inp: PermissionInput) -> PermissionDecision
+  let is_rec: Bool = str_eq(inp.claimed_permission, "recheck_required")
+  let is_empty: Bool = str_eq(inp.claimed_permission, "")
+  let claimed_other: Bool = !is_rec && !is_empty
+  if claimed_other then
+    return PermissionDecision {
+      permission: "recheck_required",
+      is_reusable_grant: false,
+      requires_owner_check: true,
+      admissible_as_credential: false,
+      rejected_grant_claim: true,
+      diagnostic: "unauthorized",
+      reason: "permission is always recheck_required in a Sui reading",
+    }
+  end
+  if inp.has_host_receipt || inp.is_adoption_receipt || inp.is_proposal || inp.is_forecast || inp.is_stale_receipt then
+    return PermissionDecision {
+      permission: "recheck_required",
+      is_reusable_grant: false,
+      requires_owner_check: true,
+      admissible_as_credential: false,
+      rejected_grant_claim: false,
+      diagnostic: "ok",
+      reason: "receipts, proposals, and forecasts never substitute for live owner permission check",
+    }
+  end
+  PermissionDecision {
+    permission: "recheck_required",
+    is_reusable_grant: false,
+    requires_owner_check: true,
+    admissible_as_credential: false,
+    rejected_grant_claim: false,
+    diagnostic: "ok",
+    reason: "permission always requires execution-time owner check",
+  }
+end
+
+export pure fn classify_affordability(inp: AffordabilityInput) -> AffordabilityDecision
+  if inp.revoked then
+    return AffordabilityDecision {
+      affordability: "unknown",
+      within_budget: false,
+      measured_zero_budget: false,
+      missing_not_zero: true,
+      requires_refresh: true,
+      diagnostic: "revoked",
+      reason: "revoked cost/budget observation cannot establish affordability",
+    }
+  end
+  if !inp.source_available || !inp.has_cost_obs || !inp.has_budget_obs then
+    return AffordabilityDecision {
+      affordability: "unknown",
+      within_budget: false,
+      measured_zero_budget: false,
+      missing_not_zero: true,
+      requires_refresh: true,
+      diagnostic: "unavailable",
+      reason: "missing cost or budget observation differs from measured zero",
+    }
+  end
+  if inp.expired then
+    return AffordabilityDecision {
+      affordability: "unknown",
+      within_budget: false,
+      measured_zero_budget: false,
+      missing_not_zero: true,
+      requires_refresh: true,
+      diagnostic: "pin_changed",
+      reason: "cost or budget observation expired past evaluation boundary",
+    }
+  end
+  if inp.unlimited_budget || inp.cost_within_budget then
+    return AffordabilityDecision {
+      affordability: "affordable",
+      within_budget: true,
+      measured_zero_budget: false,
+      missing_not_zero: false,
+      requires_refresh: false,
+      diagnostic: "ok",
+      reason: "dated cost estimate fits within owner budget",
+    }
+  end
+  AffordabilityDecision {
+    affordability: "unaffordable",
+    within_budget: false,
+    measured_zero_budget: inp.zero_remaining_budget,
+    missing_not_zero: false,
+    requires_refresh: false,
+    diagnostic: "budget_exceeded",
+    reason: "dated cost estimate exceeds remaining owner budget",
+  }
+end
+
+export pure fn classify_fit(inp: FitInput) -> FitDecision
+  if inp.revoked then
+    return FitDecision {
+      fit: "unknown",
+      appropriate_for_use: false,
+      is_advice_only: true,
+      collapses_dimensions: false,
+      requires_refresh: true,
+      diagnostic: "revoked",
+      reason: "revoked fit observation omitted",
+    }
+  end
+  if !inp.has_fit_obs || inp.expired || !inp.compatible then
+    return FitDecision {
+      fit: "unknown",
+      appropriate_for_use: false,
+      is_advice_only: true,
+      collapses_dimensions: false,
+      requires_refresh: true,
+      diagnostic: if !inp.compatible || inp.expired then "pin_changed" else "unknown" end,
+      reason: "missing, expired, or incompatible context makes fit unknown",
+    }
+  end
+  if inp.explicitly_inappropriate || !inp.appropriate then
+    return FitDecision {
+      fit: "inappropriate",
+      appropriate_for_use: false,
+      is_advice_only: true,
+      collapses_dimensions: false,
+      requires_refresh: false,
+      diagnostic: "incompatible",
+      reason: "capability marked inappropriate for current workload or constraints",
+    }
+  end
+  if inp.has_limitations || inp.has_fallbacks then
+    return FitDecision {
+      fit: "conditional",
+      appropriate_for_use: true,
+      is_advice_only: true,
+      collapses_dimensions: false,
+      requires_refresh: false,
+      diagnostic: "ok",
+      reason: "fit advisory noted with active limitations or fallback guidance",
+    }
+  end
+  FitDecision {
+    fit: "appropriate",
+    appropriate_for_use: true,
+    is_advice_only: true,
+    collapses_dimensions: false,
+    requires_refresh: false,
+    diagnostic: "ok",
+    reason: "unexpired compatible advisory observation supports workload fit",
+  }
+end
+
+pure fn dimension_can_be_irrelevant(dim: Utf8<0, 32>) -> Bool
+  str_eq(dim, "workloadDefinition") || str_eq(dim, "modelProfile") || str_eq(dim, "policyProfile") || str_eq(dim, "toolProfile") || str_eq(dim, "environment") || str_eq(dim, "population")
+end
+
+pure fn value_is_unspecified(v: Utf8<0, 128>) -> Bool
+  str_eq(v, "") || str_eq(v, "unspecified") || str_eq(v, "unknown") || str_eq(v, "*")
+end
+
+export pure fn check_dimension_compatibility(inp: DimensionCompatInput) -> DimensionCompatDecision
+  if !dimension_can_be_irrelevant(inp.dimension_name) then
+    if !str_eq(inp.dimension_name, "capability") && !str_eq(inp.dimension_name, "evaluationMethod") then
+      return DimensionCompatDecision {
+        compatible: false,
+        exact_match: false,
+        irrelevant_bypass: false,
+        unspecified_blocked: true,
+        requires_revalidation: true,
+        diagnostic: "incompatible",
+        reason: "unknown competence key dimension denied fail-closed",
+      }
+    end
+  end
+  if inp.explicitly_irrelevant && inp.method_allows_irrelevant && dimension_can_be_irrelevant(inp.dimension_name) then
+    return DimensionCompatDecision {
+      compatible: true,
+      exact_match: false,
+      irrelevant_bypass: true,
+      unspecified_blocked: false,
+      requires_revalidation: false,
+      diagnostic: "ok",
+      reason: "dimension explicitly declared irrelevant by evaluation method",
+    }
+  end
+  if value_is_unspecified(inp.recorded_value) || value_is_unspecified(inp.candidate_value) then
+    return DimensionCompatDecision {
+      compatible: false,
+      exact_match: false,
+      irrelevant_bypass: false,
+      unspecified_blocked: true,
+      requires_revalidation: true,
+      diagnostic: "pin_changed",
+      reason: "unspecified compatibility never permits silent transfer",
+    }
+  end
+  if str_eq(inp.recorded_value, inp.candidate_value) then
+    return DimensionCompatDecision {
+      compatible: true,
+      exact_match: true,
+      irrelevant_bypass: false,
+      unspecified_blocked: false,
+      requires_revalidation: false,
+      diagnostic: "ok",
+      reason: "exact applicability dimension match",
+    }
+  end
+  DimensionCompatDecision {
+    compatible: false,
+    exact_match: false,
+    irrelevant_bypass: false,
+    unspecified_blocked: false,
+    requires_revalidation: true,
+    diagnostic: "pin_changed",
+    reason: "applicability dimension drift requires revalidation",
+  }
+end
+
+export pure fn evaluate_compatibility_mask(inp: CompatibilityMaskInput) -> CompatibilityMaskDecision
+  if inp.revoked then
+    return CompatibilityMaskDecision {
+      compatible: false,
+      still_applicable: false,
+      requires_revalidation: true,
+      historical_preserved: false,
+      transfer_denied: true,
+      status: "revoked",
+      diagnostic: "revoked",
+      reason: "revoked evidence cannot transfer across contexts",
+    }
+  end
+  if !inp.has_prior_evidence then
+    return CompatibilityMaskDecision {
+      compatible: false,
+      still_applicable: false,
+      requires_revalidation: true,
+      historical_preserved: false,
+      transfer_denied: true,
+      status: "unknown",
+      diagnostic: "unknown",
+      reason: "no empirical competence evidence recorded",
+    }
+  end
+  if inp.expired then
+    return CompatibilityMaskDecision {
+      compatible: false,
+      still_applicable: false,
+      requires_revalidation: true,
+      historical_preserved: true,
+      transfer_denied: true,
+      status: "expired",
+      diagnostic: "pin_changed",
+      reason: "prior evidence expired past sampling validity cutoff",
+    }
+  end
+  if !inp.capability_compatible then
+    return CompatibilityMaskDecision {
+      compatible: false,
+      still_applicable: false,
+      requires_revalidation: true,
+      historical_preserved: true,
+      transfer_denied: true,
+      status: "incompatible",
+      diagnostic: "incompatible",
+      reason: "capability identity mismatch never transfers across capabilities",
+    }
+  end
+  let dims_ok: Bool = inp.capability_compatible && inp.workload_compatible && inp.model_compatible && inp.policy_compatible && inp.tool_compatible && inp.environment_compatible && inp.method_compatible && inp.population_compatible
+  if inp.any_unspecified then
+    return CompatibilityMaskDecision {
+      compatible: false,
+      still_applicable: false,
+      requires_revalidation: true,
+      historical_preserved: true,
+      transfer_denied: true,
+      status: "unknown",
+      diagnostic: "pin_changed",
+      reason: "unspecified compatibility never permits transfer",
+    }
+  end
+  if !dims_ok && !inp.explicit_transfer_verified then
+    return CompatibilityMaskDecision {
+      compatible: false,
+      still_applicable: false,
+      requires_revalidation: true,
+      historical_preserved: true,
+      transfer_denied: true,
+      status: "unknown",
+      diagnostic: "pin_changed",
+      reason: "configuration or profile mismatch blocks silent competence transfer",
+    }
+  end
+  CompatibilityMaskDecision {
+    compatible: true,
+    still_applicable: true,
+    requires_revalidation: false,
+    historical_preserved: true,
+    transfer_denied: false,
+    status: "applicable",
+    diagnostic: "ok",
+    reason: "all applicability dimensions match or are explicitly irrelevant",
+  }
+end
+
+export pure fn evaluate_competence(inp: CompetenceEvalInput) -> CompetenceEvalDecision
+  let counts_sum_ok: Bool = inp.pass_count <= inp.eligible && inp.fail_count <= (inp.eligible - inp.pass_count) && inp.abstain_count == (inp.eligible - inp.pass_count - inp.fail_count)
+  if !inp.counts_consistent || !counts_sum_ok || inp.overlapping_cohort then
+    return CompetenceEvalDecision {
+      valid: false,
+      competence: "unknown",
+      zero_denominator: inp.eligible == 0,
+      rate_measurable: false,
+      requires_revalidation: true,
+      must_omit: false,
+      reject_input: true,
+      coverage_warning: inp.lacks_stable_identity,
+      collapses_eligibility_scalar: false,
+      diagnostic: "conflict",
+      reason: "inconsistent cohort sum or overlapping cohort rejected",
+    }
+  end
+  if inp.revoked then
+    return CompetenceEvalDecision {
+      valid: true,
+      competence: "unknown",
+      zero_denominator: true,
+      rate_measurable: false,
+      requires_revalidation: true,
+      must_omit: true,
+      reject_input: false,
+      coverage_warning: inp.lacks_stable_identity,
+      collapses_eligibility_scalar: false,
+      diagnostic: "revoked",
+      reason: "revoked competence evidence removed from output",
+    }
+  end
+  if !inp.has_evidence then
+    return CompetenceEvalDecision {
+      valid: true,
+      competence: "unknown",
+      zero_denominator: true,
+      rate_measurable: false,
+      requires_revalidation: true,
+      must_omit: false,
+      reject_input: false,
+      coverage_warning: inp.lacks_stable_identity,
+      collapses_eligibility_scalar: false,
+      diagnostic: "unknown",
+      reason: "no empirical evaluation receipts recorded",
+    }
+  end
+  if inp.expired then
+    return CompetenceEvalDecision {
+      valid: true,
+      competence: "unknown",
+      zero_denominator: inp.eligible == 0,
+      rate_measurable: false,
+      requires_revalidation: true,
+      must_omit: false,
+      reject_input: false,
+      coverage_warning: inp.lacks_stable_identity,
+      collapses_eligibility_scalar: false,
+      diagnostic: "pin_changed",
+      reason: "competence evidence expired; revalidation required",
+    }
+  end
+  if !inp.compatible then
+    return CompetenceEvalDecision {
+      valid: true,
+      competence: "unknown",
+      zero_denominator: inp.eligible == 0,
+      rate_measurable: false,
+      requires_revalidation: true,
+      must_omit: false,
+      reject_input: false,
+      coverage_warning: inp.lacks_stable_identity,
+      collapses_eligibility_scalar: false,
+      diagnostic: "pin_changed",
+      reason: "configuration changed without compatible or model-independent proof",
+    }
+  end
+  if inp.eligible == 0 then
+    return CompetenceEvalDecision {
+      valid: true,
+      competence: "unknown",
+      zero_denominator: true,
+      rate_measurable: false,
+      requires_revalidation: true,
+      must_omit: false,
+      reject_input: false,
+      coverage_warning: inp.lacks_stable_identity,
+      collapses_eligibility_scalar: false,
+      diagnostic: "unknown",
+      reason: "zero eligible denominator yields unknown rather than 0% or 100%",
+    }
+  end
+  if inp.pass_count == 0 && inp.fail_count > 0 then
+    return CompetenceEvalDecision {
+      valid: true,
+      competence: "failing",
+      zero_denominator: false,
+      rate_measurable: true,
+      requires_revalidation: false,
+      must_omit: false,
+      reject_input: false,
+      coverage_warning: inp.lacks_stable_identity,
+      collapses_eligibility_scalar: false,
+      diagnostic: "ok",
+      reason: "empirical panel recorded zero passes and non-zero failures",
+    }
+  end
+  if inp.pass_count == 0 && inp.fail_count == 0 && inp.abstain_count > 0 then
+    return CompetenceEvalDecision {
+      valid: true,
+      competence: "abstaining",
+      zero_denominator: false,
+      rate_measurable: true,
+      requires_revalidation: false,
+      must_omit: false,
+      reject_input: false,
+      coverage_warning: inp.lacks_stable_identity,
+      collapses_eligibility_scalar: false,
+      diagnostic: "ok",
+      reason: "all eligible outcomes abstained; no pass evidence",
+    }
+  end
+  if inp.fail_count > 0 || inp.abstain_count > 0 || inp.has_blocking_limitation then
+    return CompetenceEvalDecision {
+      valid: true,
+      competence: "limited",
+      zero_denominator: false,
+      rate_measurable: true,
+      requires_revalidation: false,
+      must_omit: false,
+      reject_input: false,
+      coverage_warning: inp.lacks_stable_identity,
+      collapses_eligibility_scalar: false,
+      diagnostic: "ok",
+      reason: "empirical panel shows successes alongside failures, abstentions, or limitations",
+    }
+  end
+  CompetenceEvalDecision {
+    valid: true,
+    competence: "measured",
+    zero_denominator: false,
+    rate_measurable: true,
+    requires_revalidation: false,
+    must_omit: false,
+    reject_input: false,
+    coverage_warning: inp.lacks_stable_identity,
+    collapses_eligibility_scalar: false,
+    diagnostic: "ok",
+    reason: "compatible cohort passed all eligible outcomes",
+  }
+end
+
+pure fn valid_availability_str(s: Utf8<0, 32>) -> Bool
+  str_eq(s, "available") || str_eq(s, "degraded") || str_eq(s, "unavailable") || str_eq(s, "unknown")
+end
+
+pure fn valid_competence_str(s: Utf8<0, 32>) -> Bool
+  str_eq(s, "measured") || str_eq(s, "limited") || str_eq(s, "failing") || str_eq(s, "abstaining") || str_eq(s, "unknown")
+end
+
+pure fn valid_affordability_str(s: Utf8<0, 32>) -> Bool
+  str_eq(s, "affordable") || str_eq(s, "unaffordable") || str_eq(s, "unknown")
+end
+
+pure fn valid_fit_str(s: Utf8<0, 32>) -> Bool
+  str_eq(s, "appropriate") || str_eq(s, "conditional") || str_eq(s, "inappropriate") || str_eq(s, "unknown")
+end
+
+export pure fn normalize_five_dimensions(inp: FiveDimensionsInput) -> FiveDimensionsDecision
+  let perm: PermissionDecision = classify_permission(PermissionInput {
+    claimed_permission: inp.claimed_permission,
+    has_host_receipt: false,
+    is_adoption_receipt: false,
+    is_proposal: false,
+    is_forecast: false,
+    is_stale_receipt: false,
+  })
+  let av_ok: Bool = valid_availability_str(inp.availability)
+  let comp_ok: Bool = valid_competence_str(inp.competence)
+  let aff_ok: Bool = valid_affordability_str(inp.affordability)
+  let fit_ok: Bool = valid_fit_str(inp.fit)
+  if !av_ok || !comp_ok || !aff_ok || !fit_ok then
+    return FiveDimensionsDecision {
+      valid: false,
+      availability: if av_ok then inp.availability else "unknown" end,
+      permission: perm.permission,
+      competence: if comp_ok then inp.competence else "unknown" end,
+      affordability: if aff_ok then inp.affordability else "unknown" end,
+      fit: if fit_ok then inp.fit else "unknown" end,
+      collapses_dimensions: false,
+      diagnostic: "incompatible",
+      reason: "invalid capability dimension value normalized safely with permission recheck_required",
+    }
+  end
+  if perm.rejected_grant_claim then
+    return FiveDimensionsDecision {
+      valid: false,
+      availability: inp.availability,
+      permission: "recheck_required",
+      competence: inp.competence,
+      affordability: inp.affordability,
+      fit: inp.fit,
+      collapses_dimensions: false,
+      diagnostic: "unauthorized",
+      reason: "non-recheck_required permission claim rejected",
+    }
+  end
+  FiveDimensionsDecision {
+    valid: true,
+    availability: inp.availability,
+    permission: "recheck_required",
+    competence: inp.competence,
+    affordability: inp.affordability,
+    fit: inp.fit,
+    collapses_dimensions: false,
+    diagnostic: "ok",
+    reason: "five capability dimensions kept orthogonal without collapsing scalar",
+  }
+end
+
+export pure fn classify_authority_signal(signal_kind: Utf8<0, 32>) -> CapabilityAuthorityDecision
+  if str_eq(signal_kind, "experiment") then
+    return CapabilityAuthorityDecision {
+      becomes_grant: false,
+      becomes_runtime_policy: false,
+      becomes_verified_outcome: false,
+      proves_superiority: false,
+      permission: "recheck_required",
+      requires_owner_check: true,
+      code: "experiment_not_policy",
+      reason: "an experiment can support a skill claim but cannot adopt a runtime policy",
+    }
+  end
+  if str_eq(signal_kind, "adoption_receipt") then
+    return CapabilityAuthorityDecision {
+      becomes_grant: false,
+      becomes_runtime_policy: true,
+      becomes_verified_outcome: false,
+      proves_superiority: false,
+      permission: "recheck_required",
+      requires_owner_check: true,
+      code: "adoption_not_superiority",
+      reason: "an adoption receipt proves rollout receipt only, not superiority or permission grant",
+    }
+  end
+  if str_eq(signal_kind, "forecast") || str_eq(signal_kind, "proposal") || str_eq(signal_kind, "stale_receipt") || str_eq(signal_kind, "reported_authority") || str_eq(signal_kind, "self_verified_proposal") || str_eq(signal_kind, "capability_reading") || str_eq(signal_kind, "competence_profile") then
+    return CapabilityAuthorityDecision {
+      becomes_grant: false,
+      becomes_runtime_policy: false,
+      becomes_verified_outcome: false,
+      proves_superiority: false,
+      permission: "recheck_required",
+      requires_owner_check: true,
+      code: "non_authoritative_signal",
+      reason: "forecasts, proposals, stale receipts, and Sui readings never grant authority or verified outcomes",
+    }
+  end
+  CapabilityAuthorityDecision {
+    becomes_grant: false,
+    becomes_runtime_policy: false,
+    becomes_verified_outcome: false,
+    proves_superiority: false,
+    permission: "recheck_required",
+    requires_owner_check: true,
+    code: "unknown_signal_denied",
+    reason: "unknown signal fail-closed; permission remains recheck_required",
+  }
+end
