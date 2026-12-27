@@ -423,25 +423,78 @@ func (m *mockNectereServer) handleEvaluate(w http.ResponseWriter, r *http.Reques
 		ev = *custom
 	}
 	item := EvaluateItem{Evaluation: ev}
-	if req.Apply && ev.Action == "graduate" && m.openGaps[exp.ID] == 0 {
-		fromState := exp.State
-		exp.State = StateGraduated
-		exp.TreatmentPct = 100
-		tr := ExperimentTransition{
-			ExperimentID: exp.ID,
-			Action:       "graduate",
-			FromState:    fromState,
-			ToState:      StateGraduated,
-			FromPct:      ev.FromPct,
-			ToPct:        100,
-			RuntimeEpoch: m.currentEpoch.Epoch,
-			Actor:        req.Actor,
-			Reason:       ev.Reason,
+	if req.Apply {
+		switch {
+		case ev.Action == "graduate" && m.openGaps[exp.ID] == 0:
+			fromState := exp.State
+			exp.State = StateGraduated
+			exp.TreatmentPct = 100
+			tr := ExperimentTransition{
+				ExperimentID: exp.ID,
+				Action:       "graduate",
+				FromState:    fromState,
+				ToState:      StateGraduated,
+				FromPct:      ev.FromPct,
+				ToPct:        100,
+				RuntimeEpoch: m.currentEpoch.Epoch,
+				Actor:        req.Actor,
+				Reason:       ev.Reason,
+			}
+			m.transitions[exp.ID] = append(m.transitions[exp.ID], tr)
+			item.Applied = true
+			item.Transition = &tr
+			item.Experiment = exp
+		case (ev.Action == "ramp_up" || ev.Action == "ramp_down" || ev.Action == "start_bake") && m.openGaps[exp.ID] == 0:
+			fromState := exp.State
+			fromPct := exp.TreatmentPct
+			if ev.ToState != "" {
+				exp.State = ev.ToState
+			}
+			exp.TreatmentPct = ev.ToPct
+			tr := ExperimentTransition{
+				ExperimentID: exp.ID,
+				Action:       ev.Action,
+				FromState:    fromState,
+				ToState:      exp.State,
+				FromPct:      fromPct,
+				ToPct:        exp.TreatmentPct,
+				RuntimeEpoch: m.currentEpoch.Epoch,
+				Actor:        req.Actor,
+				Reason:       ev.Reason,
+			}
+			m.transitions[exp.ID] = append(m.transitions[exp.ID], tr)
+			item.Applied = true
+			item.Transition = &tr
+			item.Experiment = exp
+		case ev.Action == "kill" || ev.Action == "roll_back":
+			fromState := exp.State
+			fromPct := exp.TreatmentPct
+			toState := ev.ToState
+			if toState == "" {
+				if ev.Action == "kill" {
+					toState = StateKilled
+				} else {
+					toState = StateRolledBack
+				}
+			}
+			exp.State = toState
+			exp.TreatmentPct = 0
+			tr := ExperimentTransition{
+				ExperimentID: exp.ID,
+				Action:       ev.Action,
+				FromState:    fromState,
+				ToState:      exp.State,
+				FromPct:      fromPct,
+				ToPct:        0,
+				RuntimeEpoch: m.currentEpoch.Epoch,
+				Actor:        req.Actor,
+				Reason:       ev.Reason,
+			}
+			m.transitions[exp.ID] = append(m.transitions[exp.ID], tr)
+			item.Applied = true
+			item.Transition = &tr
+			item.Experiment = exp
 		}
-		m.transitions[exp.ID] = append(m.transitions[exp.ID], tr)
-		item.Applied = true
-		item.Transition = &tr
-		item.Experiment = exp
 	}
 	_ = json.NewEncoder(w).Encode(EvaluateResponse{
 		DryRun:       !req.Apply,

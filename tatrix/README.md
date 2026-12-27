@@ -133,14 +133,16 @@ Inspect `edge_checks[]` (`parent_id`, `edge_kind`, `ready`, `reason`) as the aut
 |---|---|---|
 | *(none, no `-trial`)* | Legacy dry-run topological preview (writes nothing). | `-graph` |
 | `plan` | Validate graph and emit dry-run tree/ledger (or initialize durable state when `-state-dir` is passed). | `-graph`, `[-state-dir]`, `[-evaluator-pin]`, `[-sort-by]`, `[-sort-desc]` |
-| `run` | Execute pinned offline studies (`F1`, `F2`, `07-offline`, `[A-E][1-4]`) with durable receipts. | `-graph`, `-trial`, `-manifest`, `-state-dir`, `[-max-concurrency]`, `[-sort-by]`, `[-sort-desc]` |
+| `run` | Execute pinned offline studies (`F1`, `F2`, `07-offline`, `[A-E][1-4]`) with Ada 07 (`-runner=ada07`) or Track-2 pure-Go replays (`-runner=nectere-offline` + `-replay-manifest`). | `-graph`, `-state-dir`, `[-runner ada07|nectere-offline]`, `[-trial]`, `[-manifest]`, `[-replay-manifest]`, `[-max-concurrency]`, `[-sort-by]`, `[-sort-desc]` |
 | `status` | Rebuild `live_tree`, `ledger`, and `portfolio` strictly from durable state and receipts. | `-state-dir`, `[-sort-by]`, `[-sort-desc]` |
 | `why` | Reconstruct causal readiness, standing-auth, delegation, and advisor explanation for one node. | `-state-dir`, `-node` |
 | `pause` | Durably mark campaign paused so no new trials dispatch. | `-state-dir`, `[-reason]` |
-| `resume` | Clear paused state, reconcile interrupted slots, and finish remaining eligible nodes. | `-state-dir`, `-trial`, `-manifest`, `[-max-concurrency]` |
+| `resume` | Clear paused state, reconcile interrupted slots, and finish remaining eligible nodes (`ada07` or `nectere-offline`). | `-state-dir`, `[-runner]`, `[-trial]`, `[-manifest]`, `[-replay-manifest]`, `[-max-concurrency]` |
 | `import-evidence` | Ingest `JobObservation` JSON (array, object, or `{"observations":[...]}`) into stats and advisor wakeups. | `-state-dir`, `-evidence` |
 | `rollback` | Selective local CAS rollback or coordinated live Nectere + Tatrix rollback. | `-state-dir`, `-target` (or `-nectere-url` + `-experiment-id`), `[-reason]` |
-| `watch-jobs` | Drain/watch Nectere's authenticated loopback completion feed with persistent cursor and optional rollout reconciliation. | `-state-dir`, `-nectere-url`, `-nectere-token` (or `ADA_NECTERE_TOKEN` / `NECTERE_TOKEN`), `[-cursor-name]`, `[-experiment-id]`, `[-default-node]`, `[-exp-node-map]`, `[-page-limit]`, `[-poll-interval]`, `[-once]`, `[-reconcile-rollouts]` |
+| `watch-jobs` | Drain/watch Nectere's authenticated loopback completion feed with persistent cursor and optional rollout reconciliation/application. | `-state-dir`, `-nectere-url`, `-nectere-token` (or `ADA_NECTERE_TOKEN` / `NECTERE_TOKEN`), `[-source-kind]` (default `product`), `[-apply-rollouts]`, `[-soak-sec]`, `[-cursor-name]`, `[-experiment-id]`, `[-default-node]`, `[-exp-node-map]`, `[-page-limit]`, `[-poll-interval]`, `[-once]`, `[-reconcile-rollouts]` |
+| `nectere-init` | Seed `portfolio.json` from an atlas ZIP/directory, plan wave-1 shards (`allow_production=false`), and write initial `atlas-live.json` with zero Nectere network calls. | `-state-dir`, `-seed-atlas`, `[-bindings]`, `[-source-kind coding]`, `[-spend-cap-usd 50]`, `[-max-live 2]`, `[-max-active-shards 2]` |
+| `nectere-tick` | Run one (or `-once=false` continuous) autonomous supervision tick: feed drain, soak-gated rollout reconciliation, `NectereEvolutionAdvisor`, bounded `live_flag` launch (at most 1/24h when `-apply-rollouts`), `atlas-live.json` export. | `-state-dir`, `-nectere-url`, `-nectere-token`, `[-source-kind coding]`, `[-apply-rollouts=false]`, `[-soak-sec 86400]`, `[-once=true]`, `[-exp-node-map]`, `[-poll-interval]` |
 
 ### Companion Cross-Repo Commands
 
@@ -217,3 +219,51 @@ GOWORK=off GOPROXY=off go -C ada test -race -count=1 -v -run TestE2EDrill ./tatr
 | `TestE2EDrill_RolloutRampBakeRollbackExpiryAndGlobalDefaults` | Two-phase `paused`/`0%` staging trace, ambiguous post-commit retry idempotency, `open_gaps` gating, winning `10 -> 25 -> 50 -> 75 -> 100%` ramp + bake + zero-prompt auto-graduation, five independent receipts (plus out-of-order rejection), `10%` rollback with selective child invalidation, bounded inconclusive expiry, and unchanged global `require_approval_for_graduate=true` default for unrelated Nectere experiments. |
 | `TestE2EDrill_CombinedChangeStaleReceiptBudgetAndCampaignOrigins` | Conflicting sibling wins & failed combined change (no last-writer-wins), overlap-group deduplication, passing combined adoption, stale receipt/CAS/late-input/evaluator-pin rejection, exhausted shared budget conservation, `user`- and `tatrix`-created campaigns, dynamically generated follow-up after restart, idle-graph zero work, cold tree/ledger/pin/graph regeneration in a fresh directory from receipts/outbox/journal + immutable seed (plus missing/tampered follow-up receipt failures), and byte-identical second offline runs. |
 | `TestE2EDrill_ActivationBoundaryAndCrossRepoContracts` | Shadow dry-run (`Apply: false`), staged config verification failure with zero traffic activation, loopback/token/target/data/rollback/flag/smoke-test checks, offline-vs-production cohort & holdout isolation, real `ada-conversation` (`cmd/ada-server` live fail-closed, A3/E4 lock, `S0` `/health`, turn/browser consent & rollback tests), real `catena-labs` (`cmd/trial` 25-node/37-edge graph + `cmd/ada` CLI run/determinism/`why`/`watch-jobs` + immutable `manifest.json`), and real `nectere` durable feed / expiry / global-default tests. |
+
+## Autonomous Nectere Controller & 24h Dry-Run-First Workflow
+
+Ada Tatrix supervises Nectere experiments using explicit source-kind isolation, 24h soak/cooldown cadence guards, and atomic living-atlas exports (`nectere-atlas-live/v1`).
+
+1. **Seed offline (zero network calls):**
+   ```sh
+   GOWORK=off GOPROXY=off go -C ada run ./cmd/ada -mode=tatrix nectere-init \
+     -state-dir /tmp/tatrix-nectere \
+     -seed-atlas /path/to/atlas-seed.zip \
+     -source-kind coding -max-live 2 -max-active-shards 2
+   ```
+   This creates `portfolio.json`, plans wave-1 shard(s) under `shards/` with `allow_production=false`, and writes initial `atlas-live.json` (`mode="dry_run"`). By default `-spend-cap-usd=0` decouples the synthetic `CostUSD` cap for in-Nectere feature-flag runs (leaving `MaxCostUSD=0` on Nectere so `MaxTrials=200`, `MaxDurationSec=7d`, `WTU`, and live quota buckets govern execution; pass `-spend-cap-usd <N>` with `N > 0` to enforce an explicit USD ceiling).
+
+2. **Observe for at least 24h in dry-run mode (zero POST mutations):**
+   ```sh
+   GOWORK=off GOPROXY=off go -C ada run ./cmd/ada -mode=tatrix nectere-tick \
+     -state-dir /tmp/tatrix-nectere -nectere-url http://127.0.0.1:PORT -nectere-token "$TOKEN"
+   ```
+   Defaults: `-source-kind=coding` (always rejecting `tatrix_self`, `eval`, `doc` fail-closed), `-apply-rollouts=false`, `-soak-sec=86400`, `-once=true`. Drains completions, deterministically verifies any waiting `<campaign>.freeze` protocol root offline as `interface_ok` once the runtime epoch is positive and `open_gaps == 0`, reconciles active rollouts read-only, inspects `ListExperiments` for `current_epoch` and observational statuses, runs `NectereEvolutionAdvisor`, and refreshes `atlas-live.json` (`mode="dry_run"`) without sending any HTTP `POST` mutations.
+
+3. **Enable autonomous rollout transitions (`-apply-rollouts`):**
+   ```sh
+   GOWORK=off GOPROXY=off go -C ada run ./cmd/ada -mode=tatrix nectere-tick \
+     -state-dir /tmp/tatrix-nectere -nectere-url http://127.0.0.1:PORT -nectere-token "$TOKEN" \
+     -apply-rollouts
+   ```
+   When `-apply-rollouts=true`:
+   - Launches **at most 1** ready enabled `live_flag` node per 24h (`CanLaunchLive`) respecting `-max-live` and exclusive-layer locks.
+   - Stages each launch `paused` at `0%`, verifies stored config via `GET`, steps to `10%` `running` (`10 -> 25 -> 50 -> 100%`, `CooldownSec=86400`, `BakeHours=24`, `MinSoakSec=86400`, `AllowedSourceKind=coding`).
+   - Holds non-hard-breach evaluations (`EvaluateExperiments`) until the `86400s` soak window clears; hard safety breaches keep instant rollback.
+   - `watch-jobs` defaults remain 100% unchanged for Ada 07 (`-source-kind` empty -> `product`, `-apply-rollouts=false`).
+
+4. **Track-2 pure-Go offline replays (`-runner=nectere-offline`):**
+   ```sh
+   GOWORK=off GOPROXY=off go -C ada run ./cmd/ada -mode=tatrix run \
+     -runner nectere-offline -replay-manifest /path/to/replays.json \
+     -graph /path/to/replay-graph.json -state-dir /tmp/tatrix-offline
+   ```
+   Executes SHA-256-pinned offline Nectere replay binaries (`consilium`, `inline-inquiry`, `critic`, `context`) via `offline_nectere.go` while leaving Ada 07's strict `offlineStudy` allowlist untouched.
+
+## Nectere verification pilot — read-only assessment
+
+`ada -mode=tatrix assess-nectere -node exp-dual-google-verify-std -evidence "$STATUS" -evidence-sha256 "$APPROVED_SHA256"` previews a pinned Nectere assessment. Repeat separately with `exp-free-flash-precheck` and its own evidence and digest. Use the **raw** JSON response from the authenticated Nectere `GET /api/telemetry/experiments/{id}` approved at freeze time (maximum 4 MiB), not a page of completions or a reduced client serialization. Preserve it privately outside the checkout. Supply its lowercase SHA-256 from an independently approved inventory. A digest binds bytes, not source authenticity or freshness. Validate the actual registry, schedule, cohort eligibility, data rights and sampling protocol before interpreting the output.
+
+[NewVerificationTrial](../adapters/tatrix/pilot.go) returns an evaluator pin and a `tatrix.Trial` for one offline primary. The [Fari policy](../adapters/tatrix/internal/pilot/pilot.fari) maps Nectere's own assessment into `blocked`, `retire`, `inconclusive`, or at most tier-1 `advance`. It never applies an evaluation or calls the network. The CLI does not open campaign state. Rerunning a frozen preview is not fresh evidence. The ordinary `run` and `resume` still select the Ada 07 runner.
+
+The pilot requires consistent epoch, update, stage, assignment-based sample-ratio checks, complete linked arms, valid WTU metrics, no telemetry gaps, positive Nectere ramp/bake advice and lower mean WTU with a two-study Bonferroni screen. Aggregate stats can span previous stages: if counts do not match cleanly, block rather than treating them as fresh evidence. Even exact counts cannot prove unit-level provenance, disjointness or joint exposure balance. Before commissioning a holdout, independently verify product-only rows by assigned unit, terminal generation, original stage and other flag arm. A new holdout evaluator is required for tier 2. No automatic graduation, code change, or flag cleanup follows from this pilot.

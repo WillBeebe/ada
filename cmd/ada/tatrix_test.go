@@ -523,3 +523,285 @@ func TestTatrixCLIWatchJobsAndLiveRollback(t *testing.T) {
 		t.Fatalf("expected Nectere rollback pct=0 and state=rolled_back, got pct=%v state=%v", gotPct, gotState)
 	}
 }
+
+func TestTatrixWatchJobsSourceKindAndApplyRolloutsPreservesAda07Default(t *testing.T) {
+	const token = "cli-watch-source-token"
+	var (
+		mu        sync.Mutex
+		evalCalls int
+	)
+	boolTrue := true
+	events := []tatrixadapter.CompletionEvent{
+		{
+			EventID: "e-prod", JobID: "j-prod", Seq: 1, SourceKind: tatrixadapter.SourceKindProduct,
+			TerminalStatus: "completed", TerminalGen: 1, HasExposure: true,
+			PrimaryExperimentID: "exp-1", PrimaryArm: "treatment", QualityScore: 0.90,
+			PlanningEvent: &boolTrue,
+		},
+		{
+			EventID: "e-coding", JobID: "j-coding", Seq: 2, SourceKind: tatrixadapter.SourceKindCoding,
+			TerminalStatus: "completed", TerminalGen: 1, HasExposure: true,
+			PrimaryExperimentID: "exp-1", PrimaryArm: "control", QualityScore: 0.70,
+			PlanningEvent: &boolTrue,
+		},
+		{
+			EventID: "e-self", JobID: "j-self", Seq: 3, SourceKind: tatrixadapter.SourceKindTatrixSelf,
+			TerminalStatus: "completed", TerminalGen: 1, HasExposure: true,
+			PrimaryExperimentID: "exp-1", PrimaryArm: "treatment", QualityScore: 0.10,
+			PlanningEvent: &boolTrue,
+		},
+		{
+			EventID: "e-doc", JobID: "j-doc", Seq: 4, SourceKind: tatrixadapter.SourceKindDoc,
+			TerminalStatus: "completed", TerminalGen: 1, HasExposure: true,
+			PrimaryExperimentID: "exp-1", PrimaryArm: "treatment", QualityScore: 0.10,
+			PlanningEvent: &boolTrue,
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Sidecar-Token") != token {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/telemetry/experiments/completions":
+			_ = json.NewEncoder(w).Encode(tatrixadapter.CompletionFeedPage{
+				Events: events, SinceSeq: 0, NextSeq: 4, LatestSeq: 4,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/telemetry/experiments/evaluate":
+			mu.Lock()
+			evalCalls++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(tatrixadapter.EvaluateResponse{
+				CurrentEpoch: tatrixadapter.RuntimeEpoch{Epoch: 1},
+			})
+		default:
+			http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	planGraph := func(dir string) {
+		t.Helper()
+		g := tatrix.Graph{
+			Campaign: "watch-source-kind",
+			Nodes: []tatrix.Node{
+				{
+					ID: "A1", Title: "A1", Hypothesis: "H", Comparator: "control",
+					PrimaryMetric: "quality_score", ExposureWindow: "24h",
+					StoppingRule: "msprt_alpha_0.05", ExpectedCostMillicents: 100, RollbackPath: "pin:base",
+				},
+			},
+		}
+		if _, err := tatrix.Plan(t.Context(), dir, g, "eval-pin-src"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Default omitted flags MUST keep Ada07 behavior unchanged (product only, 0 eval calls).
+	defDir := t.TempDir()
+	planGraph(defDir)
+	var buf bytes.Buffer
+	if err := runTatrixArgs(t.Context(), &buf, tatrixCLIOptions{}, []string{
+		"watch-jobs", "-state-dir", defDir, "-nectere-url", srv.URL, "-nectere-token", token, "-exp-node-map", "exp-1=A1", "-once",
+	}); err != nil {
+		t.Fatalf("watch-jobs default: %v", err)
+	}
+	var out struct {
+		Poll tatrixadapter.PollResult `json:"poll"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Poll.ImportedCount != 1 || out.Poll.FilteredCount != 3 {
+		t.Fatalf("default watch-jobs MUST import 1 product & filter 3 non-product, got %+v", out.Poll)
+	}
+
+	// Explicit -source-kind coding imports coding and rejects product, tatrix_self, doc.
+	codeDir := t.TempDir()
+	planGraph(codeDir)
+	buf.Reset()
+	if err := runTatrixArgs(t.Context(), &buf, tatrixCLIOptions{}, []string{
+		"watch-jobs", "-state-dir", codeDir, "-nectere-url", srv.URL, "-nectere-token", token, "-exp-node-map", "exp-1=A1", "-source-kind", "coding", "-once",
+	}); err != nil {
+		t.Fatalf("watch-jobs -source-kind coding: %v", err)
+	}
+	out = struct {
+		Poll tatrixadapter.PollResult `json:"poll"`
+	}{}
+	if err := json.Unmarshal(buf.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Poll.ImportedCount != 1 || out.Poll.FilteredCount != 3 || out.Poll.FilteredByKind[tatrixadapter.SourceKindProduct] != 1 {
+		t.Fatalf("coding watch-jobs expected 1 coding import & 3 filtered (including product), got %+v", out.Poll)
+	}
+
+	// Disallowed -source-kind tatrix_self fails closed.
+	buf.Reset()
+	if err := runTatrixArgs(t.Context(), &buf, tatrixCLIOptions{}, []string{
+		"watch-jobs", "-state-dir", codeDir, "-nectere-url", srv.URL, "-nectere-token", token, "-source-kind", "tatrix_self", "-once",
+	}); err == nil {
+		t.Fatal("expected watch-jobs to reject tatrix_self")
+	}
+
+	mu.Lock()
+	gotEvals := evalCalls
+	mu.Unlock()
+	if gotEvals != 0 {
+		t.Fatalf("expected 0 eval calls without -apply-rollouts, got %d", gotEvals)
+	}
+
+	// Verify -apply-rollouts triggers eval on watch-jobs while -reconcile-rollouts without it does not.
+	mock := newFakeNectereMock(t, nil)
+	applyDir := t.TempDir()
+	planGraph(applyDir)
+	watchClient, err := tatrixadapter.NewClient(tatrixadapter.ClientConfig{
+		BaseURL: mock.URL(),
+		Token:   testSuperviseToken,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord, err := tatrixadapter.NewRolloutCoordinator(tatrixadapter.RolloutCoordinatorConfig{
+		Client:   watchClient,
+		StateDir: applyDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	launchedWatch, err := coord.LaunchExperiment(t.Context(), tatrixadapter.LaunchRequest{
+		Campaign:          "watch-source-kind",
+		NodeID:            "A1",
+		FlagKey:           "flag_watch",
+		Layer:             "l1",
+		LayerMode:         "orthogonal",
+		PrimaryMetric:     "quality_score",
+		HypothesisVersion: 1,
+		CandidateDigest:   "sha256:cand-watch",
+		BaselineDigest:    "sha256:base-watch",
+		RollbackRef:       "pin:base",
+		Creator:           "tatrix-supervisor",
+		PolicyRev:         "rev-1",
+		ControlDefaultOff: true,
+		SmokeTested:       true,
+		RampSteps:         []int{10, 25, 50, 75, 100},
+		MaxTrials:         200,
+		MaxCostUSD:        25.0,
+		MaxDurationSec:    86400,
+	})
+	if err != nil {
+		t.Fatalf("LaunchExperiment: %v", err)
+	}
+	watchExpID := launchedWatch.Record.ExperimentID
+	mock.mu.Lock()
+	mock.evaluations[watchExpID] = &tatrixadapter.ExperimentEvaluation{
+		ExperimentID: watchExpID, FlagKey: "flag_watch", Action: "ramp_up",
+		FromState: tatrixadapter.StateRunning, ToState: tatrixadapter.StateRunning, FromPct: 10, ToPct: 25, Reason: "win",
+	}
+	mock.mu.Unlock()
+	buf.Reset()
+	if err := runTatrixArgs(t.Context(), &buf, tatrixCLIOptions{}, []string{
+		"watch-jobs", "-state-dir", applyDir, "-nectere-url", mock.URL(), "-nectere-token", testSuperviseToken, "-reconcile-rollouts", "-once",
+	}); err != nil {
+		t.Fatalf("watch-jobs -reconcile-rollouts: %v", err)
+	}
+	mock.mu.Lock()
+	evalBeforeApply := mock.evalCount
+	mock.mu.Unlock()
+	if evalBeforeApply != 0 {
+		t.Fatalf("expected 0 eval calls with -reconcile-rollouts only, got %d", evalBeforeApply)
+	}
+	buf.Reset()
+	if err := runTatrixArgs(t.Context(), &buf, tatrixCLIOptions{}, []string{
+		"watch-jobs", "-state-dir", applyDir, "-nectere-url", mock.URL(), "-nectere-token", testSuperviseToken, "-apply-rollouts", "-once",
+	}); err != nil {
+		t.Fatalf("watch-jobs -apply-rollouts: %v", err)
+	}
+	mock.mu.Lock()
+	evalAfterApply := mock.evalCount
+	pctAfterApply := mock.experiments[watchExpID].TreatmentPct
+	mock.mu.Unlock()
+	if evalAfterApply != 1 || pctAfterApply != 25 {
+		t.Fatalf("watch-jobs -apply-rollouts expected evalCount=1 pct=25, got eval=%d pct=%d", evalAfterApply, pctAfterApply)
+	}
+}
+
+func TestTatrixRunAndResumeNectereOfflineRunner(t *testing.T) {
+	binPath, binSHA := buildFakeReplayBinaryForCLI(t, "consilium-replay", `package main
+import "fmt"
+func main() {
+	fmt.Println(`+"`"+`{"Windows":120,"Questions":120,"Turns":20,"Changes":4,"Matches":96,"SoloMatches":80}`+"`"+`)
+}`)
+	dir := t.TempDir()
+	manifestPath := filepath.Join(dir, "replays.json")
+	if err := os.WriteFile(manifestPath, []byte(`[{"kind":"consilium","binary_path":"`+filepath.ToSlash(binPath)+`","sha256":"`+binSHA+`"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	g := tatrix.Graph{
+		Campaign: "track2-offline",
+		Nodes: []tatrix.Node{
+			{
+				ID: "consilium", Title: "Consilium Replay", Hypothesis: "Quorum beats solo",
+				Comparator: "solo", PrimaryMetric: "quorum_accuracy", ExposureWindow: "offline",
+				StoppingRule: "fixed", ExpectedCostMillicents: 100, RollbackPath: "pin:solo",
+				Kind: "experiment", Target: tatrix.TargetOffline,
+			},
+		},
+	}
+	graphPath := filepath.Join(dir, "replay-graph.json")
+	gRaw, _ := json.Marshal(g)
+	if err := os.WriteFile(graphPath, gRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default Ada07 runner MUST continue rejecting "consilium" without loosening offlineStudy regex.
+	var buf bytes.Buffer
+	if err := runTatrixArgs(t.Context(), &buf, tatrixCLIOptions{}, []string{
+		"run", "-graph", graphPath, "-state-dir", filepath.Join(dir, "ada07-reject"), "-trial", binPath, "-manifest", manifestPath,
+	}); err == nil || !strings.Contains(err.Error(), "not an offline Ada 07 study") {
+		t.Fatalf("expected Ada07 default runner to reject consilium node, got err=%v", err)
+	}
+
+	// Unknown -runner MUST fail closed.
+	buf.Reset()
+	if err := runTatrixArgs(t.Context(), &buf, tatrixCLIOptions{}, []string{
+		"run", "-runner", "shell", "-graph", graphPath, "-state-dir", filepath.Join(dir, "bad-runner"), "-replay-manifest", manifestPath,
+	}); err == nil {
+		t.Fatal("expected unknown -runner to fail closed")
+	}
+
+	// -runner=nectere-offline executes pure-Go replay cleanly and resume works cleanly.
+	stateDir := filepath.Join(dir, "offline-state")
+	buf.Reset()
+	if err := runTatrixArgs(t.Context(), &buf, tatrixCLIOptions{}, []string{
+		"run", "-runner", "nectere-offline", "-replay-manifest", manifestPath, "-graph", graphPath, "-state-dir", stateDir,
+	}); err != nil {
+		t.Fatalf("run -runner=nectere-offline: %v", err)
+	}
+	var rep tatrix.Report
+	if err := json.Unmarshal(buf.Bytes(), &rep); err != nil {
+		t.Fatalf("decode run report: %v", err)
+	}
+	if len(rep.Entries) != 1 || rep.Entries[0].Status != "interface_ok" || rep.Entries[0].Result == nil || rep.Entries[0].Result.Decision != "proceed" {
+		t.Fatalf("expected consilium interface_ok/proceed via nectere-offline, got %+v", rep.Entries)
+	}
+
+	buf.Reset()
+	if err := runTatrixArgs(t.Context(), &buf, tatrixCLIOptions{}, []string{"pause", "-state-dir", stateDir, "-reason", "test_pause"}); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	if err := runTatrixArgs(t.Context(), &buf, tatrixCLIOptions{}, []string{
+		"resume", "-runner", "nectere-offline", "-replay-manifest", manifestPath, "-state-dir", stateDir,
+	}); err != nil {
+		t.Fatalf("resume -runner=nectere-offline: %v", err)
+	}
+	var resumed tatrix.Report
+	if err := json.Unmarshal(buf.Bytes(), &resumed); err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Paused || len(resumed.Entries) != 1 || resumed.Entries[0].Status != "interface_ok" {
+		t.Fatalf("unexpected resumed report: %+v", resumed)
+	}
+}
