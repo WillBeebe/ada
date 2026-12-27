@@ -1,0 +1,117 @@
+fari 5
+export application ownership
+
+profile name "tatrix_ownership" max_loop_steps 128 max_alloc_bytes 4096 max_call_depth 8
+
+# Classify an explicit ownership handoff request for an existing Nectere study.
+# 0 = allow_handoff
+# 1 = missing_grant
+# 2 = ineligible_state_or_quarantined
+# 3 = pending_actions_or_open_gaps
+# 4 = epoch_mismatch
+# 5 = config_mismatch
+# 6 = owner_mismatch
+# 7 = observe_only_no_exclusivity
+export pure fn classify_handoff(
+  grant_valid: Bool,
+  not_quarantined: Bool,
+  active_state: Bool,
+  no_open_gaps: Bool,
+  epoch_match: Bool,
+  config_match: Bool,
+  owner_match: Bool,
+  pending_reconciled: Bool,
+  exclusivity_verified: Bool
+) -> UInt8
+  if !grant_valid then
+    return 1u8
+  end
+  if !not_quarantined || !active_state then
+    return 2u8
+  end
+  if !epoch_match then
+    return 4u8
+  end
+  if !config_match then
+    return 5u8
+  end
+  if !owner_match then
+    return 6u8
+  end
+  if !no_open_gaps || !pending_reconciled then
+    return 3u8
+  end
+  if !exclusivity_verified then
+    return 7u8
+  end
+  0u8
+end
+
+# Gate any mutating managed write (scoped evaluate/apply or lifecycle write).
+# 0 = allow_write
+# 1 = unowned
+# 2 = missing_grant
+# 3 = no_exclusivity_or_stale_owner
+# 4 = stopped_or_inactive
+# 5 = stale_epoch
+# 6 = config_or_policy_drift
+export pure fn authorize_managed_write(
+  owned_by_ledger: Bool,
+  is_handoff: Bool,
+  grant_valid: Bool,
+  exclusivity_verified: Bool,
+  active_state: Bool,
+  epoch_match: Bool,
+  config_match: Bool,
+  policy_match: Bool
+) -> UInt8
+  if !owned_by_ledger then
+    return 1u8
+  end
+  if is_handoff && !grant_valid then
+    return 2u8
+  end
+  if is_handoff && !exclusivity_verified then
+    return 3u8
+  end
+  if is_handoff && !epoch_match then
+    return 5u8
+  end
+  if !config_match || !policy_match then
+    return 6u8
+  end
+  if !active_state then
+    return 4u8
+  end
+  0u8
+end
+
+# Classify a strictly read-only shadow observation of an existing Nectere study.
+# 0 = blocked (inconsistent or open telemetry gaps)
+# 1 = retire_harm (harm, kill action, or guardrail breaches)
+# 2 = stopped (terminal or halted state)
+# 3 = observe_only (unowned active study; never auto-apply)
+# 4 = shadow_recommend_advance (owned study with mutating dry-run action)
+# 5 = hold (no action recommended)
+export pure fn classify_shadow(
+  consistent: Bool,
+  harm: Bool,
+  has_open_gaps: Bool,
+  stopped: Bool,
+  owned: Bool,
+  eval_action_mutating: Bool
+) -> UInt8
+  if !consistent || has_open_gaps then
+    return 0u8
+  end
+  if harm then
+    return 1u8
+  end
+  if stopped then
+    return 2u8
+  end
+  if !owned then
+    return 3u8
+  end
+  if eval_action_mutating then 4u8 else 5u8 end
+end

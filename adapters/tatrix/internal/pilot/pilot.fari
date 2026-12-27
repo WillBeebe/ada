@@ -1,0 +1,32 @@
+fari 5
+export application pilot
+
+profile name "nectere_pilot" max_loop_steps 128 max_alloc_bytes 4096 max_call_depth 8
+
+# Map a frozen Nectere assessment to a research decision, never a rollout action.
+# 0 = blocked, 1 = inconclusive, 2 = retire, 3 = nominate for independent replication.
+export pure fn classify(
+  consistent: Bool,
+  harm: Bool,
+  complete: Bool,
+  eligible: Bool,
+  sample_floor: UInt64,
+  control: UInt64,
+  treatment: UInt64,
+  significant: Bool,
+  cheaper: Bool
+) -> UInt8
+  if !consistent then
+    return 0u8
+  end
+  if harm then
+    return 2u8
+  end
+  if !complete then
+    return 0u8
+  end
+  if !eligible || sample_floor == 0u64 || control < sample_floor || treatment < sample_floor then
+    return 1u8
+  end
+  if significant && cheaper then 3u8 else 1u8 end
+end

@@ -3,20 +3,25 @@ module github.com/WillBeebe/ada
 go 1.26.0
 
 require (
-	github.com/WillBeebe/eventum v0.3.0
-	github.com/WillBeebe/mater v0.3.1-0.20261225181841-b2fd4b5bf56c
-	github.com/WillBeebe/memoria v0.2.0
+	github.com/WillBeebe/ada-conversation v0.2.0
+	github.com/WillBeebe/eventum v0.5.0
+	github.com/WillBeebe/mater v0.4.0
+	github.com/WillBeebe/memoria v0.2.1-0.20261225181841-48678821fb09
 	github.com/WillBeebe/memoria/mater v0.3.0
-	github.com/WillBeebe/nectere/v2 v2.4.0
+	github.com/WillBeebe/nectere/v2 v2.7.0
+	github.com/WillBeebe/pgwire v0.1.1
 	modernc.org/sqlite v1.64.0
 )
 
 require (
 	github.com/WillBeebe/comlink v1.7.0 // indirect
 	github.com/WillBeebe/fabrica v0.2.0 // indirect
-	github.com/WillBeebe/fari/wire v0.0.0-20261224044103-598c5406e254 // indirect
-	github.com/WillBeebe/nexum/v3 v3.10.0 // indirect
-	github.com/WillBeebe/speculum v0.1.0 // indirect
+	github.com/WillBeebe/fari/file v0.1.0 // indirect
+	github.com/WillBeebe/fari/wire v0.2.0 // indirect
+	github.com/WillBeebe/nectere/sdk v0.1.0 // indirect
+	github.com/WillBeebe/nexum/v3 v3.11.0 // indirect
+	github.com/WillBeebe/posta v0.0.0-20261225221110-e72e5df77944 // indirect
+	github.com/WillBeebe/speculum v0.2.0 // indirect
 	github.com/WillBeebe/vestigium v0.1.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/jsonschema-go v0.4.2 // indirect

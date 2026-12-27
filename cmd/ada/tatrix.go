@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/WillBeebe/ada"
+	"github.com/WillBeebe/ada/adapters/localtrial"
 	tatrixadapter "github.com/WillBeebe/ada/adapters/tatrix"
 	"github.com/WillBeebe/ada/tatrix"
 	"github.com/WillBeebe/mater"
@@ -25,20 +27,52 @@ import (
 // arbitrary graph-supplied flags. This adapter only admits offline studies.
 var offlineStudy = regexp.MustCompile(`^(F1|F2|07-offline|[A-E][1-4])$`)
 
+// tatrixAdapterKind is the typed adapter selector routing trial execution
+// before any adapter-specific graph or node ID checks.
+type tatrixAdapterKind string
+
+const (
+	adapterAda07Offline     tatrixAdapterKind = "ada07_offline"
+	adapterLocalEvaluatorV1 tatrixAdapterKind = localtrial.AdapterSelector
+)
+
+func parseTatrixAdapter(raw string) (tatrixAdapterKind, error) {
+	switch strings.TrimSpace(raw) {
+	case "", string(adapterAda07Offline):
+		return adapterAda07Offline, nil
+	case string(adapterLocalEvaluatorV1):
+		return adapterLocalEvaluatorV1, nil
+	default:
+		return "", fmt.Errorf("tatrix: unknown -adapter %q (want %s|%s)", raw, adapterAda07Offline, adapterLocalEvaluatorV1)
+	}
+}
+
 type tatrixCLIOptions struct {
 	Op                string
+	Adapter           string
 	Graph             string
 	Trial             string
 	Manifest          string
+	Evaluator         string
+	EvaluatorRev      string
+	EvaluatorConfig   string
+	Workload          string
+	ControlPolicy     string
+	PrimaryMetric     string
+	MetricDirection   string
+	EvalBudget        uint64
+	EvalTimeout       time.Duration
 	StateDir          string
 	EvaluatorPin      string
 	Node              string
 	Reason            string
 	Target            string
 	EvidencePath      string
+	EvidenceSHA       string
 	SortBy            string
 	SortDesc          bool
 	MaxConcurrency    int
+	AutoAdoptWins     bool
 	NectereURL        string
 	NectereToken      string
 	CursorName        string
@@ -49,32 +83,70 @@ type tatrixCLIOptions struct {
 	PageLimit         int
 	Once              bool
 	ReconcileRollouts bool
+	SourceKind        string
+	ApplyRollouts     bool
+	SeedAtlas         string
+	BindingsPath      string
+	SpendCapUSD       float64
+	MaxLive           int
+	MaxActiveShards   int
+	SoakSec           int64
+	Runner            string
+	ReplayManifest    string
+	Now               func() time.Time
+	onceSet           bool
+	spendCapSet       bool
+	maxLiveSet        bool
+	maxShardsSet      bool
+	soakSecSet        bool
 }
 
 func bindTatrixFlags(fs *flag.FlagSet, o *tatrixCLIOptions) {
-	fs.StringVar(&o.Op, "tatrix-op", o.Op, "Tatrix operation: plan|run|status|why|pause|resume|import-evidence|rollback|watch-jobs")
+	fs.StringVar(&o.Op, "tatrix-op", o.Op, "Tatrix operation: plan|run|status|why|pause|resume|import-evidence|assess-nectere|rollback|watch-jobs|nectere-init|nectere-tick")
+	fs.StringVar(&o.Adapter, "adapter", o.Adapter, "Tatrix trial adapter selector: ada07_offline|local_evaluator_v1 (default ada07_offline)")
 	fs.StringVar(&o.Graph, "graph", o.Graph, "Tatrix campaign JSON (for plan and run)")
-	fs.StringVar(&o.Trial, "trial", o.Trial, "trusted local Ada 07 offline trial binary (for run and resume)")
+	fs.StringVar(&o.Trial, "trial", o.Trial, "trusted local Ada 07 offline trial binary (for ada07_offline run and resume)")
 	fs.StringVar(&o.Manifest, "manifest", o.Manifest, "Ada 07 fixture manifest for -trial")
+	fs.StringVar(&o.Evaluator, "evaluator", o.Evaluator, "operator-installed evaluator selector for -adapter=local_evaluator_v1 (e.g. local_queue_policy_v1)")
+	fs.StringVar(&o.EvaluatorRev, "evaluator-revision", o.EvaluatorRev, "expected revision of the operator-installed evaluator for -adapter=local_evaluator_v1")
+	fs.StringVar(&o.EvaluatorConfig, "evaluator-config", o.EvaluatorConfig, "JSON config file for -adapter=local_evaluator_v1")
+	fs.StringVar(&o.Workload, "workload", o.Workload, "workload/input fixture JSON path for -adapter=local_evaluator_v1")
+	fs.StringVar(&o.ControlPolicy, "control-policy", o.ControlPolicy, "baseline control policy name for -adapter=local_evaluator_v1")
+	fs.StringVar(&o.PrimaryMetric, "primary-metric", o.PrimaryMetric, "primary metric name for -adapter=local_evaluator_v1")
+	fs.StringVar(&o.MetricDirection, "metric-direction", o.MetricDirection, "metric direction (minimize|maximize) for -adapter=local_evaluator_v1")
+	fs.Uint64Var(&o.EvalBudget, "eval-budget", o.EvalBudget, "per-trial budget cap in millicents for -adapter=local_evaluator_v1")
+	fs.DurationVar(&o.EvalTimeout, "eval-timeout", o.EvalTimeout, "per-trial timeout for -adapter=local_evaluator_v1 (default 30s)")
 	fs.StringVar(&o.StateDir, "state-dir", o.StateDir, "optional directory for durable local FileStore, SQLite, Obligation, and Tatrix campaign state")
 	fs.StringVar(&o.EvaluatorPin, "evaluator-pin", o.EvaluatorPin, "optional evaluator pin override for Tatrix plan")
 	fs.StringVar(&o.Node, "node", o.Node, "node ID for Tatrix why")
 	fs.StringVar(&o.Reason, "reason", o.Reason, "operator reason for Tatrix pause or rollback")
 	fs.StringVar(&o.Target, "target", o.Target, "candidate pin digest or node ID for Tatrix rollback")
-	fs.StringVar(&o.EvidencePath, "evidence", o.EvidencePath, "path to JobObservation JSON file for Tatrix import-evidence")
+	fs.StringVar(&o.EvidencePath, "evidence", o.EvidencePath, "JobObservation JSON for import-evidence or frozen Nectere status for assess-nectere")
+	fs.StringVar(&o.EvidenceSHA, "evidence-sha256", o.EvidenceSHA, "approved status export SHA-256 for assess-nectere")
 	fs.StringVar(&o.SortBy, "sort-by", o.SortBy, "ledger sort key for plan|run|status|resume (id|realized_impact|projected_impact|cost|uncertainty|roi)")
 	fs.BoolVar(&o.SortDesc, "sort-desc", o.SortDesc, "sort Tatrix ledger descending")
 	fs.IntVar(&o.MaxConcurrency, "max-concurrency", o.MaxConcurrency, "maximum concurrent offline trials for Tatrix run|resume")
-	fs.StringVar(&o.NectereURL, "nectere-url", o.NectereURL, "authenticated loopback Nectere HTTP base URL for watch-jobs or live rollback")
+	fs.BoolVar(&o.AutoAdoptWins, "auto-adopt", o.AutoAdoptWins, "automatically adopt winning CAS candidate pins during run|resume")
+	fs.StringVar(&o.NectereURL, "nectere-url", o.NectereURL, "authenticated loopback Nectere HTTP base URL for watch-jobs, nectere-tick, or live rollback")
 	fs.StringVar(&o.NectereToken, "nectere-token", o.NectereToken, "Nectere bearer/sidecar auth token (falls back to ADA_NECTERE_TOKEN / NECTERE_TOKEN)")
-	fs.StringVar(&o.CursorName, "cursor-name", o.CursorName, "durable Nectere completion feed cursor name for watch-jobs")
-	fs.StringVar(&o.ExperimentID, "experiment-id", o.ExperimentID, "optional Nectere experiment_id filter (watch-jobs) or target (live rollback)")
+	fs.StringVar(&o.CursorName, "cursor-name", o.CursorName, "durable Nectere completion feed cursor name for watch-jobs or nectere-tick")
+	fs.StringVar(&o.ExperimentID, "experiment-id", o.ExperimentID, "optional Nectere experiment_id filter (watch-jobs/nectere-tick) or target (live rollback)")
 	fs.StringVar(&o.DefaultNode, "default-node", o.DefaultNode, "default Tatrix node ID for unmapped ordinary product completions in watch-jobs")
-	fs.StringVar(&o.ExpNodeMap, "exp-node-map", o.ExpNodeMap, "optional comma-separated experiment_id=node_id mappings for watch-jobs")
-	fs.DurationVar(&o.PollInterval, "poll-interval", o.PollInterval, "poll interval for watch-jobs (default 2s)")
-	fs.IntVar(&o.PageLimit, "page-limit", o.PageLimit, "completion feed page size for watch-jobs (default 100)")
-	fs.BoolVar(&o.Once, "once", o.Once, "drain currently available completion feed pages once and exit in watch-jobs")
+	fs.StringVar(&o.ExpNodeMap, "exp-node-map", o.ExpNodeMap, "optional comma-separated experiment_id=node_id mappings for watch-jobs/nectere-tick")
+	fs.DurationVar(&o.PollInterval, "poll-interval", o.PollInterval, "poll interval for watch-jobs or continuous nectere-tick (default 2s)")
+	fs.IntVar(&o.PageLimit, "page-limit", o.PageLimit, "completion feed page size for watch-jobs or nectere-tick (default 100)")
+	fs.Var(trackedBool{val: &o.Once, set: &o.onceSet}, "once", "drain currently available completion feed pages once and exit in watch-jobs, or run a single nectere-tick (default true for nectere-tick)")
 	fs.BoolVar(&o.ReconcileRollouts, "reconcile-rollouts", o.ReconcileRollouts, "reconcile active managed rollouts from local ledger during watch-jobs")
+	fs.StringVar(&o.SourceKind, "source-kind", o.SourceKind, "completion source kind filter (watch-jobs default: product; nectere-init/nectere-tick default: coding)")
+	fs.BoolVar(&o.ApplyRollouts, "apply-rollouts", o.ApplyRollouts, "apply sequential rollout transitions and live launches in watch-jobs or nectere-tick")
+	fs.StringVar(&o.SeedAtlas, "seed-atlas", o.SeedAtlas, "seed atlas ZIP or directory of campaign graphs for nectere-init")
+	fs.StringVar(&o.BindingsPath, "bindings", o.BindingsPath, "optional JSON flag bindings map for nectere-init")
+	fs.Var(trackedFloat64{val: &o.SpendCapUSD, set: &o.spendCapSet, def: defaultNectereSpendCapUSD}, "spend-cap-usd", "optional synthetic USD spend ceiling for nectere-init/nectere-tick (default 0: decoupled for in-Nectere feature-flag runs; pass >0 to enforce)")
+	fs.Var(trackedInt{val: &o.MaxLive, set: &o.maxLiveSet, def: defaultNectereMaxLive}, "max-live", "maximum concurrent live experiments for nectere-init")
+	fs.Var(trackedInt{val: &o.MaxActiveShards, set: &o.maxShardsSet, def: defaultNectereMaxShards}, "max-active-shards", "maximum concurrent active shards for nectere-init")
+	fs.Var(trackedInt64{val: &o.SoakSec, set: &o.soakSecSet, def: tatrixadapter.DefaultNectereMinSoakSec}, "soak-sec", "minimum soak seconds before evaluation (default 86400 for nectere-tick)")
+	fs.StringVar(&o.Runner, "runner", o.Runner, "offline runner implementation for run|resume (ada07|nectere-offline)")
+	fs.StringVar(&o.ReplayManifest, "replay-manifest", o.ReplayManifest, "operator-pinned pure-Go replay manifest JSON for -runner=nectere-offline")
 }
 
 func filePin(path string) (string, error) {
@@ -124,15 +196,30 @@ func runTatrixArgs(ctx context.Context, out io.Writer, opts tatrixCLIOptions, ar
 	return runTatrixCmd(ctx, out, opts)
 }
 
+func (o tatrixCLIOptions) hasLocalEvalInputs() bool {
+	return strings.TrimSpace(o.Evaluator) != "" ||
+		strings.TrimSpace(o.EvaluatorConfig) != "" ||
+		strings.TrimSpace(o.Workload) != ""
+}
+
 func runTatrixCmd(ctx context.Context, out io.Writer, opts tatrixCLIOptions) error {
 	op := strings.ToLower(strings.TrimSpace(opts.Op))
 	if op == "" {
-		// Legacy default behavior: preview topological order when -trial is empty
-		// (without writing state), or run offline trials when -trial is provided.
-		if opts.Trial == "" {
-			return runTatrixLegacyPreview(out, opts.Graph)
+		adapter, err := parseTatrixAdapter(opts.Adapter)
+		if err != nil {
+			return err
 		}
-		op = "run"
+		// Legacy default behavior: preview topological order when no execution inputs
+		// are provided (without writing state), or run trials when provided.
+		if adapter == adapterLocalEvaluatorV1 && opts.hasLocalEvalInputs() {
+			op = "run"
+		} else if strings.EqualFold(strings.TrimSpace(opts.Runner), runnerNectereOffline) && strings.TrimSpace(opts.ReplayManifest) != "" {
+			op = "run"
+		} else if opts.Trial == "" {
+			return runTatrixLegacyPreview(out, opts.Graph)
+		} else {
+			op = "run"
+		}
 	}
 
 	switch op {
@@ -148,15 +235,50 @@ func runTatrixCmd(ctx context.Context, out io.Writer, opts tatrixCLIOptions) err
 		return runTatrixPause(ctx, out, opts)
 	case "resume":
 		return runTatrixResume(ctx, out, opts)
+	case "assess-nectere":
+		return assessNectere(ctx, out, opts)
 	case "import-evidence":
 		return runTatrixImportEvidence(ctx, out, opts)
 	case "rollback":
 		return runTatrixRollback(ctx, out, opts)
 	case "watch-jobs":
 		return runTatrixWatchJobs(ctx, out, opts)
+	case "nectere-init":
+		return runNectereInit(ctx, out, opts)
+	case "nectere-tick":
+		return runNectereTick(ctx, out, opts)
 	default:
-		return fmt.Errorf("tatrix: unknown operation %q (want plan|run|status|why|pause|resume|import-evidence|rollback|watch-jobs)", op)
+		return fmt.Errorf("tatrix: unknown operation %q (want plan|run|status|why|pause|resume|import-evidence|assess-nectere|rollback|watch-jobs|nectere-init|nectere-tick)", op)
 	}
+}
+
+// assessNectere previews one frozen pilot result without writing campaign state.
+func assessNectere(ctx context.Context, out io.Writer, opts tatrixCLIOptions) error {
+	if opts.Node == "" || opts.EvidencePath == "" || opts.EvidenceSHA == "" {
+		return errors.New("assess-nectere requires -node, -evidence and -evidence-sha256")
+	}
+	f, err := os.Open(opts.EvidencePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, (4<<20)+1))
+	if err != nil {
+		return err
+	}
+	pin, trial, err := tatrixadapter.NewVerificationTrial(raw, opts.EvidenceSHA)
+	if err != nil {
+		return err
+	}
+	result, err := trial(ctx, tatrix.Request{ID: opts.Node, Target: tatrix.TargetOffline})
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(struct {
+		Node   string        `json:"node"`
+		Pin    string        `json:"evaluator_pin"`
+		Result tatrix.Result `json:"result"`
+	}{opts.Node, pin, result})
 }
 
 func decodeGraphFile(path string) (tatrix.Graph, error) {
@@ -192,17 +314,30 @@ func runTatrixLegacyPreview(out io.Writer, graphPath string) error {
 }
 
 func runTatrixPlan(ctx context.Context, out io.Writer, opts tatrixCLIOptions) error {
+	adapter, err := parseTatrixAdapter(opts.Adapter)
+	if err != nil {
+		return err
+	}
 	g, err := decodeGraphFile(opts.Graph)
 	if err != nil {
 		return err
 	}
 	evalPin := strings.TrimSpace(opts.EvaluatorPin)
 	if evalPin == "" {
-		gp, err := filePin(opts.Graph)
-		if err != nil {
-			return err
+		if adapter == adapterLocalEvaluatorV1 && opts.hasLocalEvalInputs() {
+			pinOpts := opts
+			pinOpts.StateDir = "" // plan must not persist receipt artifacts
+			evalPin, _, err = buildLocalEvalTrial(pinOpts, &g)
+			if err != nil {
+				return err
+			}
+		} else {
+			gp, err := filePin(opts.Graph)
+			if err != nil {
+				return err
+			}
+			evalPin = mater.TupleDigest("ada.tatrix.plan/v1", gp)
 		}
-		evalPin = mater.TupleDigest("ada.tatrix.plan/v1", gp)
 	}
 	rep, err := tatrix.Plan(ctx, opts.StateDir, g, evalPin, tatrix.RunOptions{
 		SortBy:   opts.SortBy,
@@ -212,6 +347,49 @@ func runTatrixPlan(ctx context.Context, out io.Writer, opts tatrixCLIOptions) er
 		return err
 	}
 	return json.NewEncoder(out).Encode(rep)
+}
+
+func buildLocalEvalTrial(opts tatrixCLIOptions, g *tatrix.Graph) (string, tatrix.Trial, error) {
+	var cfg localtrial.Config
+	if strings.TrimSpace(opts.EvaluatorConfig) != "" {
+		var err error
+		cfg, err = localtrial.LoadConfigFile(opts.EvaluatorConfig)
+		if err != nil {
+			return "", nil, err
+		}
+	}
+	if v := strings.TrimSpace(opts.Evaluator); v != "" {
+		cfg.EvaluatorSelector = v
+	}
+	if v := strings.TrimSpace(opts.EvaluatorRev); v != "" {
+		cfg.EvaluatorRevision = v
+	}
+	if v := strings.TrimSpace(opts.Workload); v != "" {
+		cfg.WorkloadPath = v
+	}
+	if v := strings.TrimSpace(opts.ControlPolicy); v != "" {
+		cfg.ControlPolicy = v
+	}
+	if v := strings.TrimSpace(opts.PrimaryMetric); v != "" {
+		cfg.PrimaryMetric = v
+	}
+	if v := strings.TrimSpace(opts.MetricDirection); v != "" {
+		cfg.MetricDirection = v
+	}
+	if opts.EvalBudget > 0 {
+		cfg.BudgetMillicents = opts.EvalBudget
+	} else if strings.TrimSpace(opts.EvaluatorConfig) == "" && cfg.BudgetMillicents == 0 {
+		cfg.BudgetMillicents = 100
+	}
+	if opts.EvalTimeout > 0 {
+		cfg.Timeout = opts.EvalTimeout
+	} else if cfg.Timeout <= 0 && cfg.TimeoutSec == 0 {
+		cfg.Timeout = 30 * time.Second
+	}
+	cfg.StateDir = opts.StateDir
+	cfg.Graph = g
+	cfg.Registry = localtrial.DefaultRegistry()
+	return localtrial.NewTrial(cfg)
 }
 
 func buildOfflineTrial(trial, manifest, state string) (string, tatrix.Trial, error) {
@@ -266,30 +444,91 @@ func buildOfflineTrial(trial, manifest, state string) (string, tatrix.Trial, err
 	return pin, execute, nil
 }
 
+// routeTatrixTrial routes by typed adapter selector BEFORE both graph-level and
+// trial-level Ada 07 study ID checks so Ada 07 regex rules remain intact inside
+// the ada07_offline path without constraining independent local evaluators.
+func routeTatrixTrial(opts tatrixCLIOptions, g *tatrix.Graph) (tatrixAdapterKind, string, tatrix.Trial, error) {
+	adapter, err := parseTatrixAdapter(opts.Adapter)
+	if err != nil {
+		return "", "", nil, err
+	}
+	switch adapter {
+	case adapterAda07Offline:
+		if g != nil {
+			order, err := g.Order()
+			if err != nil {
+				return "", "", nil, err
+			}
+			for _, n := range order {
+				if !offlineStudy.MatchString(n.ID) {
+					return "", "", nil, fmt.Errorf("%s: not an offline Ada 07 study", n.ID)
+				}
+			}
+		}
+		pin, execute, err := buildOfflineTrial(opts.Trial, opts.Manifest, opts.StateDir)
+		return adapter, pin, execute, err
+	case adapterLocalEvaluatorV1:
+		if strings.TrimSpace(opts.StateDir) == "" {
+			return "", "", nil, errors.New("tatrix: -state-dir is required for trials")
+		}
+		pin, execute, err := buildLocalEvalTrial(opts, g)
+		if err != nil {
+			return "", "", nil, err
+		}
+		if want := strings.TrimSpace(opts.EvaluatorPin); want != "" && want != pin {
+			return "", "", nil, fmt.Errorf("%w: evaluator pin mismatch (%s != %s)", ada.ErrScopeMismatch, pin, want)
+		}
+		return adapter, pin, execute, nil
+	default:
+		return "", "", nil, fmt.Errorf("tatrix: unsupported adapter %q", adapter)
+	}
+}
+
 func runTatrixRun(ctx context.Context, out io.Writer, opts tatrixCLIOptions) error {
+	adapter, err := parseTatrixAdapter(opts.Adapter)
+	if err != nil {
+		return err
+	}
 	g, err := decodeGraphFile(opts.Graph)
 	if err != nil {
 		return err
 	}
-	order, err := g.Order()
-	if err != nil {
-		return err
+	runner := strings.ToLower(strings.TrimSpace(opts.Runner))
+	if adapter == adapterLocalEvaluatorV1 && runner != "" && runner != defaultNectereRunner {
+		return fmt.Errorf("tatrix run: cannot combine -adapter=%s with -runner=%s", adapter, opts.Runner)
 	}
-	for _, n := range order {
-		if !offlineStudy.MatchString(n.ID) {
-			return fmt.Errorf("%s: not an offline Ada 07 study", n.ID)
+	var (
+		pin     string
+		execute tatrix.Trial
+	)
+	if adapter == adapterLocalEvaluatorV1 {
+		_, pin, execute, err = routeTatrixTrial(opts, &g)
+	} else {
+		if runner == "" {
+			runner = defaultNectereRunner
+		}
+		switch runner {
+		case defaultNectereRunner:
+			_, pin, execute, err = routeTatrixTrial(opts, &g)
+		case runnerNectereOffline:
+			if _, err = g.Order(); err != nil {
+				return err
+			}
+			pin, execute, err = buildNectereOfflineTrial(opts.ReplayManifest, opts.StateDir)
+		default:
+			return fmt.Errorf("tatrix run: unknown -runner %q (want ada07|nectere-offline)", opts.Runner)
 		}
 	}
-	pin, execute, err := buildOfflineTrial(opts.Trial, opts.Manifest, opts.StateDir)
 	if err != nil {
 		return err
 	}
 	var report tatrix.Report
-	if opts.SortBy != "" || opts.SortDesc || opts.MaxConcurrency > 0 {
+	if opts.SortBy != "" || opts.SortDesc || opts.MaxConcurrency > 0 || opts.AutoAdoptWins {
 		report, err = tatrix.RunWithOptions(ctx, opts.StateDir, g, pin, execute, tatrix.RunOptions{
 			SortBy:         opts.SortBy,
 			SortDesc:       opts.SortDesc,
 			MaxConcurrency: opts.MaxConcurrency,
+			AutoAdoptWins:  opts.AutoAdoptWins,
 		})
 	} else {
 		report, err = tatrix.Run(ctx, opts.StateDir, g, pin, execute)
@@ -336,18 +575,83 @@ func runTatrixPause(ctx context.Context, out io.Writer, opts tatrixCLIOptions) e
 	return json.NewEncoder(out).Encode(rep)
 }
 
+func readPersistedTatrixContext(stateDir, graphPath string) (*tatrix.Graph, string, error) {
+	var gPtr *tatrix.Graph
+	if strings.TrimSpace(graphPath) != "" {
+		g, err := decodeGraphFile(graphPath)
+		if err != nil {
+			return nil, "", err
+		}
+		gPtr = &g
+	}
+	raw, err := os.ReadFile(filepath.Join(stateDir, "tatrix_state.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return gPtr, "", nil
+		}
+		return gPtr, "", err
+	}
+	var persisted struct {
+		EvaluatorPin string       `json:"evaluator_pin"`
+		Graph        tatrix.Graph `json:"graph"`
+	}
+	if err := json.Unmarshal(raw, &persisted); err != nil {
+		return gPtr, "", err
+	}
+	if gPtr == nil && persisted.Graph.Campaign != "" {
+		gPtr = &persisted.Graph
+	}
+	return gPtr, persisted.EvaluatorPin, nil
+}
+
 func runTatrixResume(ctx context.Context, out io.Writer, opts tatrixCLIOptions) error {
 	if strings.TrimSpace(opts.StateDir) == "" {
 		return errors.New("tatrix resume: -state-dir is required")
 	}
-	_, execute, err := buildOfflineTrial(opts.Trial, opts.Manifest, opts.StateDir)
+	adapter, err := parseTatrixAdapter(opts.Adapter)
 	if err != nil {
 		return err
+	}
+	runner := strings.ToLower(strings.TrimSpace(opts.Runner))
+	if adapter == adapterLocalEvaluatorV1 && runner != "" && runner != defaultNectereRunner {
+		return fmt.Errorf("tatrix resume: cannot combine -adapter=%s with -runner=%s", adapter, opts.Runner)
+	}
+	var execute tatrix.Trial
+	switch adapter {
+	case adapterAda07Offline:
+		if runner == "" {
+			runner = defaultNectereRunner
+		}
+		switch runner {
+		case defaultNectereRunner:
+			_, execute, err = buildOfflineTrial(opts.Trial, opts.Manifest, opts.StateDir)
+		case runnerNectereOffline:
+			_, execute, err = buildNectereOfflineTrial(opts.ReplayManifest, opts.StateDir)
+		default:
+			return fmt.Errorf("tatrix resume: unknown -runner %q (want ada07|nectere-offline)", opts.Runner)
+		}
+		if err != nil {
+			return err
+		}
+	case adapterLocalEvaluatorV1:
+		gPtr, storedPin, rErr := readPersistedTatrixContext(opts.StateDir, opts.Graph)
+		if rErr != nil {
+			return rErr
+		}
+		var pin string
+		pin, execute, err = buildLocalEvalTrial(opts, gPtr)
+		if err != nil {
+			return err
+		}
+		if storedPin != "" && storedPin != pin {
+			return fmt.Errorf("%w: evaluator changed before resume (%s != %s)", ada.ErrScopeMismatch, pin, storedPin)
+		}
 	}
 	rep, err := tatrix.Resume(ctx, opts.StateDir, execute, tatrix.RunOptions{
 		SortBy:         opts.SortBy,
 		SortDesc:       opts.SortDesc,
 		MaxConcurrency: opts.MaxConcurrency,
+		AutoAdoptWins:  opts.AutoAdoptWins,
 	})
 	if err != nil {
 		return err
@@ -507,7 +811,7 @@ func runTatrixWatchJobs(ctx context.Context, out io.Writer, opts tatrixCLIOption
 		return err
 	}
 	var coord *tatrixadapter.RolloutCoordinator
-	if opts.ReconcileRollouts {
+	if opts.ReconcileRollouts || opts.ApplyRollouts {
 		coord, err = tatrixadapter.NewRolloutCoordinator(tatrixadapter.RolloutCoordinatorConfig{
 			Client:   client,
 			StateDir: opts.StateDir,
@@ -518,15 +822,16 @@ func runTatrixWatchJobs(ctx context.Context, out io.Writer, opts tatrixCLIOption
 		}
 	}
 	consumer, err := tatrixadapter.NewFeedConsumer(tatrixadapter.FeedConsumerConfig{
-		Client:           client,
-		StateDir:         opts.StateDir,
-		CursorName:       opts.CursorName,
-		ExperimentID:     opts.ExperimentID,
-		DefaultNodeID:    opts.DefaultNode,
-		ExperimentToNode: expMap,
-		Ledger:           ledger,
-		PageLimit:        opts.PageLimit,
-		PollInterval:     opts.PollInterval,
+		Client:            client,
+		StateDir:          opts.StateDir,
+		CursorName:        opts.CursorName,
+		ExperimentID:      opts.ExperimentID,
+		AllowedSourceKind: opts.SourceKind,
+		DefaultNodeID:     opts.DefaultNode,
+		ExperimentToNode:  expMap,
+		Ledger:            ledger,
+		PageLimit:         opts.PageLimit,
+		PollInterval:      opts.PollInterval,
 		RunOptions: tatrix.RunOptions{
 			SortBy:   opts.SortBy,
 			SortDesc: opts.SortDesc,
@@ -550,7 +855,22 @@ func runTatrixWatchJobs(ctx context.Context, out io.Writer, opts tatrixCLIOption
 				Poll:      pr,
 			}
 			if coord != nil {
-				recs, rErr := coord.ReconcileAllActive(ctx, false)
+				var (
+					recs []tatrixadapter.ReconcileResult
+					rErr error
+				)
+				if opts.ApplyRollouts {
+					if opts.soakSecSet {
+						recs, rErr = coord.ReconcileAllActiveWithOptions(ctx, tatrixadapter.ReconcileOptions{
+							TriggerEval: true,
+							MinSoakSec:  opts.SoakSec,
+						})
+					} else {
+						recs, rErr = coord.ReconcileAllActive(ctx, true)
+					}
+				} else {
+					recs, rErr = coord.ReconcileAllActive(ctx, false)
+				}
 				if rErr != nil {
 					return rErr
 				}

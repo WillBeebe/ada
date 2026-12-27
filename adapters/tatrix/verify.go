@@ -1,6 +1,9 @@
 package tatrix
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -8,26 +11,105 @@ import (
 	"strings"
 )
 
+// ConfigDigest computes a deterministic SHA-256 hex digest over the immutable
+// structural, assignment-hashing, and statistical configuration of spec.
+// Volatile runtime fields (state, treatment_pct, timestamps, owner) and the
+// graduation approval gate (checked separately via StoredConfigExpectation) are
+// excluded so the same digest pins configuration before, during, and after an
+// ownership handoff or authorized traffic ramp.
+func ConfigDigest(spec ExperimentSpec) string {
+	type canonicalConfig struct {
+		ID                         string  `json:"id"`
+		FlagKey                    string  `json:"flag_key"`
+		Layer                      string  `json:"layer"`
+		LayerMode                  string  `json:"layer_mode"`
+		Salt                       string  `json:"salt"`
+		BucketStart                int     `json:"bucket_start"`
+		BucketEnd                  int     `json:"bucket_end"`
+		PrimaryMetric              string  `json:"primary_metric"`
+		RampSteps                  []int   `json:"ramp_steps,omitempty"`
+		CooldownSec                int64   `json:"cooldown_sec"`
+		BakeHours                  float64 `json:"bake_hours"`
+		BakeMinTrials              int     `json:"bake_min_trials"`
+		MinTrialsPerArm            int     `json:"min_trials_per_arm"`
+		SRMAlpha                   float64 `json:"srm_alpha"`
+		MSPRTAlpha                 float64 `json:"msprt_alpha"`
+		MSPRTTau                   float64 `json:"msprt_tau"`
+		HardAcceptDropPP           float64 `json:"hard_accept_drop_pp"`
+		HardErrorSpikePP           float64 `json:"hard_error_spike_pp"`
+		SoftGen1DropPP             float64 `json:"soft_gen1_drop_pp"`
+		SoftCostIncreasePct        float64 `json:"soft_cost_increase_pct"`
+		SoftP95DurationIncreasePct float64 `json:"soft_p95_duration_increase_pct"`
+		MinWinCostSavedPct         float64 `json:"min_win_cost_saved_pct"`
+		MinWinAcceptLiftPP         float64 `json:"min_win_accept_lift_pp"`
+		MinWTUValidRatio           float64 `json:"min_wtu_valid_ratio"`
+	}
+	var ramps []int
+	if len(spec.Config.RampSteps) > 0 {
+		ramps = slices.Clone(spec.Config.RampSteps)
+		slices.Sort(ramps)
+		ramps = slices.Compact(ramps)
+	}
+	cc := canonicalConfig{
+		ID:                         strings.TrimSpace(spec.ID),
+		FlagKey:                    strings.TrimSpace(spec.FlagKey),
+		Layer:                      strings.TrimSpace(spec.Layer),
+		LayerMode:                  strings.TrimSpace(spec.LayerMode),
+		Salt:                       strings.TrimSpace(spec.Salt),
+		BucketStart:                spec.BucketStart,
+		BucketEnd:                  spec.BucketEnd,
+		PrimaryMetric:              strings.TrimSpace(spec.PrimaryMetric),
+		RampSteps:                  ramps,
+		CooldownSec:                spec.Config.CooldownSec,
+		BakeHours:                  spec.Config.BakeHours,
+		BakeMinTrials:              spec.Config.BakeMinTrials,
+		MinTrialsPerArm:            spec.Config.MinTrialsPerArm,
+		SRMAlpha:                   spec.Config.SRMAlpha,
+		MSPRTAlpha:                 spec.Config.MSPRTAlpha,
+		MSPRTTau:                   spec.Config.MSPRTTau,
+		HardAcceptDropPP:           spec.Config.HardAcceptDropPP,
+		HardErrorSpikePP:           spec.Config.HardErrorSpikePP,
+		SoftGen1DropPP:             spec.Config.SoftGen1DropPP,
+		SoftCostIncreasePct:        spec.Config.SoftCostIncreasePct,
+		SoftP95DurationIncreasePct: spec.Config.SoftP95DurationIncreasePct,
+		MinWinCostSavedPct:         spec.Config.MinWinCostSavedPct,
+		MinWinAcceptLiftPP:         spec.Config.MinWinAcceptLiftPP,
+		MinWTUValidRatio:           spec.Config.MinWTUValidRatio,
+	}
+	raw, _ := json.Marshal(cc)
+	h := sha256.New()
+	h.Write([]byte("ada.tatrix.config/v1\x00"))
+	h.Write(raw)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // StoredConfigExpectation defines the exact Nectere experiment & management policy
 // invariants verified fail-closed before activating traffic or applying evaluations.
 type StoredConfigExpectation struct {
-	ExperimentID    string
-	FlagKey         string
-	Layer           string
-	LayerMode       string
-	PrimaryMetric   string
-	Creator         string
-	PolicyRev       string
-	RampSteps       []int
-	MaxTrials       int
-	MaxCostUSD      float64
-	MaxDurationSec  int64
-	BakeHours       float64
-	BakeMinTrials   int
-	MinTrialsPerArm int
-	CooldownSec     int64
-	ExpectedState   string
-	ExpectedPct     *int
+	ExperimentID                       string
+	FlagKey                            string
+	Layer                              string
+	LayerMode                          string
+	PrimaryMetric                      string
+	Creator                            string
+	PolicyRev                          string
+	AllowedSourceKind                  string `json:"allowed_source_kind,omitempty"`
+	RampSteps                          []int
+	MaxTrials                          int
+	MaxCostUSD                         float64
+	MaxDurationSec                     int64
+	BakeHours                          float64
+	BakeMinTrials                      int
+	MinTrialsPerArm                    int
+	CooldownSec                        int64
+	ExpectedState                      string
+	ExpectedPct                        *int
+	ExpectedRequireApprovalForGraduate *bool
+	ExpectedSalt                       string
+	ExpectedBucketStart                *int
+	ExpectedBucketEnd                  *int
+	ExpectedRuntimeEpoch               int64
+	ExpectedConfigDigest               string
 }
 
 // VerifyStoredConfig enforces that Nectere's persisted experiment and policy
@@ -53,6 +135,23 @@ func VerifyStoredConfig(status ExperimentStatusResponse, want StoredConfigExpect
 	if want.PrimaryMetric != "" && exp.PrimaryMetric != want.PrimaryMetric {
 		return fmt.Errorf("%w: primary_metric=%q does not match expected %q", ErrConfigVerificationFailed, exp.PrimaryMetric, want.PrimaryMetric)
 	}
+	if want.ExpectedSalt != "" && exp.Salt != want.ExpectedSalt {
+		return fmt.Errorf("%w: salt=%q does not match expected %q", ErrConfigVerificationFailed, exp.Salt, want.ExpectedSalt)
+	}
+	if want.ExpectedBucketStart != nil && exp.BucketStart != *want.ExpectedBucketStart {
+		return fmt.Errorf("%w: bucket_start=%d does not match expected %d", ErrConfigVerificationFailed, exp.BucketStart, *want.ExpectedBucketStart)
+	}
+	if want.ExpectedBucketEnd != nil && exp.BucketEnd != *want.ExpectedBucketEnd {
+		return fmt.Errorf("%w: bucket_end=%d does not match expected %d", ErrConfigVerificationFailed, exp.BucketEnd, *want.ExpectedBucketEnd)
+	}
+	if want.ExpectedRuntimeEpoch > 0 && exp.RuntimeEpoch != want.ExpectedRuntimeEpoch {
+		return fmt.Errorf("%w: runtime_epoch=%d does not match expected %d", ErrConfigVerificationFailed, exp.RuntimeEpoch, want.ExpectedRuntimeEpoch)
+	}
+	if want.ExpectedConfigDigest != "" {
+		if got := ConfigDigest(*exp); got != want.ExpectedConfigDigest {
+			return fmt.Errorf("%w: config_digest=%s does not match pinned %s", ErrConfigVerificationFailed, got, want.ExpectedConfigDigest)
+		}
+	}
 	if status.Policy == nil {
 		return fmt.Errorf("%w: missing management policy for %s", ErrConfigVerificationFailed, exp.ID)
 	}
@@ -74,15 +173,30 @@ func VerifyStoredConfig(status ExperimentStatusResponse, want StoredConfigExpect
 	if want.PolicyRev != "" && policyRev != want.PolicyRev {
 		return fmt.Errorf("%w: policy_rev=%q does not match expected %q", ErrConfigVerificationFailed, policyRev, want.PolicyRev)
 	}
-	// Require explicit product source_kind isolation (never allow empty or non-product).
-	if !strings.EqualFold(strings.TrimSpace(pol.AllowedSourceKind), SourceKindProduct) {
-		return fmt.Errorf("%w: allowed_source_kind=%q must explicitly equal %q", ErrConfigVerificationFailed, pol.AllowedSourceKind, SourceKindProduct)
+	// Require explicit allowed_source_kind isolation (empty defaults strictly to "product";
+	// "coding" is allowed when explicitly requested; "eval", "doc", and "tatrix_self"
+	// are always rejected fail-closed).
+	wantSourceKind, err := normalizeAllowedSourceKind(want.AllowedSourceKind)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrConfigVerificationFailed, err)
 	}
-	if exp.Config.RequireApprovalForGraduate == nil || *exp.Config.RequireApprovalForGraduate {
-		return fmt.Errorf("%w: require_approval_for_graduate must be explicitly false for Tatrix-managed experiment %s", ErrConfigVerificationFailed, exp.ID)
+	if !IsAllowedSourceKind(pol.AllowedSourceKind, wantSourceKind) {
+		return fmt.Errorf("%w: allowed_source_kind=%q must explicitly equal %q", ErrConfigVerificationFailed, pol.AllowedSourceKind, wantSourceKind)
 	}
-	if exp.State == StateAwaitingGraduationApproval {
-		return fmt.Errorf("%w: Tatrix-managed experiment %s entered manual %q state", ErrConfigVerificationFailed, exp.ID, StateAwaitingGraduationApproval)
+	if want.ExpectedRequireApprovalForGraduate != nil {
+		if exp.Config.RequireApprovalForGraduate == nil || *exp.Config.RequireApprovalForGraduate != *want.ExpectedRequireApprovalForGraduate {
+			return fmt.Errorf("%w: require_approval_for_graduate does not match expected %v for %s", ErrConfigVerificationFailed, *want.ExpectedRequireApprovalForGraduate, exp.ID)
+		}
+		if !*want.ExpectedRequireApprovalForGraduate && exp.State == StateAwaitingGraduationApproval {
+			return fmt.Errorf("%w: Tatrix-managed experiment %s entered manual %q state", ErrConfigVerificationFailed, exp.ID, StateAwaitingGraduationApproval)
+		}
+	} else {
+		if exp.Config.RequireApprovalForGraduate == nil || *exp.Config.RequireApprovalForGraduate {
+			return fmt.Errorf("%w: require_approval_for_graduate must be explicitly false for Tatrix-managed experiment %s", ErrConfigVerificationFailed, exp.ID)
+		}
+		if exp.State == StateAwaitingGraduationApproval {
+			return fmt.Errorf("%w: Tatrix-managed experiment %s entered manual %q state", ErrConfigVerificationFailed, exp.ID, StateAwaitingGraduationApproval)
+		}
 	}
 	if len(want.RampSteps) > 0 && !slices.Equal(exp.Config.RampSteps, want.RampSteps) {
 		return fmt.Errorf("%w: ramp_steps=%v does not match expected %v", ErrConfigVerificationFailed, exp.Config.RampSteps, want.RampSteps)
@@ -118,22 +232,55 @@ func VerifyStoredConfig(status ExperimentStatusResponse, want StoredConfigExpect
 }
 
 func expectationFromRecord(rec ManagedRolloutRecord) StoredConfigExpectation {
+	exp := StoredConfigExpectation{
+		ExperimentID:      rec.ExperimentID,
+		FlagKey:           rec.FlagKey,
+		Layer:             rec.Layer,
+		LayerMode:         rec.LayerMode,
+		PrimaryMetric:     rec.PrimaryMetric,
+		Creator:           rec.Creator,
+		PolicyRev:         rec.PolicyRev,
+		AllowedSourceKind: rec.AllowedSourceKind,
+		RampSteps:         slices.Clone(rec.RampSteps),
+		MaxTrials:         rec.MaxTrials,
+		MaxCostUSD:        rec.MaxCostUSD,
+		MaxDurationSec:    rec.MaxDurationSec,
+		BakeHours:         rec.BakeHours,
+		BakeMinTrials:     rec.BakeMinTrials,
+		MinTrialsPerArm:   rec.MinTrialsPerArm,
+		CooldownSec:       rec.CooldownSec,
+	}
+	if rec.PreserveManualGraduationGate {
+		tr := true
+		exp.ExpectedRequireApprovalForGraduate = &tr
+	}
+	if rec.Handoff != nil && strings.TrimSpace(rec.Handoff.PinnedConfigDigest) != "" {
+		exp.ExpectedConfigDigest = strings.TrimSpace(rec.Handoff.PinnedConfigDigest)
+	} else if strings.TrimSpace(rec.PinnedConfigDigest) != "" {
+		exp.ExpectedConfigDigest = strings.TrimSpace(rec.PinnedConfigDigest)
+	}
+	return exp
+}
+
+func expectationFromPendingLaunch(intent PendingLaunchIntent) StoredConfigExpectation {
 	return StoredConfigExpectation{
-		ExperimentID:    rec.ExperimentID,
-		FlagKey:         rec.FlagKey,
-		Layer:           rec.Layer,
-		LayerMode:       rec.LayerMode,
-		PrimaryMetric:   rec.PrimaryMetric,
-		Creator:         rec.Creator,
-		PolicyRev:       rec.PolicyRev,
-		RampSteps:       slices.Clone(rec.RampSteps),
-		MaxTrials:       rec.MaxTrials,
-		MaxCostUSD:      rec.MaxCostUSD,
-		MaxDurationSec:  rec.MaxDurationSec,
-		BakeHours:       rec.BakeHours,
-		BakeMinTrials:   rec.BakeMinTrials,
-		MinTrialsPerArm: rec.MinTrialsPerArm,
-		CooldownSec:     rec.CooldownSec,
+		ExperimentID:         intent.ExperimentID,
+		FlagKey:              intent.FlagKey,
+		Layer:                intent.Layer,
+		LayerMode:            intent.LayerMode,
+		PrimaryMetric:        intent.PrimaryMetric,
+		Creator:              intent.Creator,
+		PolicyRev:            intent.PolicyRev,
+		AllowedSourceKind:    intent.AllowedSourceKind,
+		RampSteps:            slices.Clone(intent.RampSteps),
+		MaxTrials:            intent.MaxTrials,
+		MaxCostUSD:           intent.MaxCostUSD,
+		MaxDurationSec:       intent.MaxDurationSec,
+		BakeHours:            intent.BakeHours,
+		BakeMinTrials:        intent.BakeMinTrials,
+		MinTrialsPerArm:      intent.MinTrialsPerArm,
+		CooldownSec:          intent.CooldownSec,
+		ExpectedConfigDigest: intent.StagedConfigDigest,
 	}
 }
 
@@ -141,6 +288,11 @@ func expectationFromRecord(rec ManagedRolloutRecord) StoredConfigExpectation {
 // every immutable identity field of an already-confirmed rollout record (preventing
 // silent CandidatePin, digest, rollback_ref, or campaign/node mutation on retry).
 func VerifyLaunchIdentityMatchesRecord(req LaunchRequest, expID, layer, layerMode, primaryMetric string, rec ManagedRolloutRecord) error {
+	reqKind := firstNonEmpty(strings.ToLower(strings.TrimSpace(req.AllowedSourceKind)), SourceKindProduct)
+	recKind := firstNonEmpty(strings.ToLower(strings.TrimSpace(rec.AllowedSourceKind)), SourceKindProduct)
+	if reqKind != recKind {
+		return fmt.Errorf("%w: allowed_source_kind %q != stored %q", ErrLaunchIdentityConflict, reqKind, recKind)
+	}
 	return compareImmutableLaunchIdentity(
 		expID,
 		strings.TrimSpace(req.Campaign),
@@ -176,6 +328,11 @@ func VerifyLaunchIdentityMatchesRecord(req LaunchRequest, expID, layer, layerMod
 // VerifyLaunchIdentityMatchesPending enforces that a retried LaunchRequest matches
 // every immutable identity field recorded in its durable PendingLaunchIntent.
 func VerifyLaunchIdentityMatchesPending(req LaunchRequest, expID, layer, layerMode, primaryMetric string, intent PendingLaunchIntent) error {
+	reqKind := firstNonEmpty(strings.ToLower(strings.TrimSpace(req.AllowedSourceKind)), SourceKindProduct)
+	intentKind := firstNonEmpty(strings.ToLower(strings.TrimSpace(intent.AllowedSourceKind)), SourceKindProduct)
+	if reqKind != intentKind {
+		return fmt.Errorf("%w: allowed_source_kind %q != stored %q", ErrLaunchIdentityConflict, reqKind, intentKind)
+	}
 	return compareImmutableLaunchIdentity(
 		expID,
 		strings.TrimSpace(req.Campaign),
@@ -282,6 +439,9 @@ func validateLaunchRequest(req LaunchRequest) error {
 	case !req.SmokeTested:
 		return errors.New("tatrix-adapter: candidate must pass control-path smoke test before launch")
 	default:
+		if _, err := normalizeAllowedSourceKind(req.AllowedSourceKind); err != nil {
+			return err
+		}
 		return nil
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -20,6 +21,9 @@ import (
 
 // ErrInjectedCrash is returned when a test-configured CrashFault fires.
 var ErrInjectedCrash = errors.New("tatrix: injected crash fault")
+
+// ErrStaleRevision is returned fail-closed when a caller or delayed wake targets a superseded campaign revision.
+var ErrStaleRevision = errors.New("tatrix: stale campaign revision")
 
 // CrashFault configures deterministic crash injection points across durable state boundaries.
 type CrashFault struct {
@@ -45,6 +49,11 @@ type RunOptions struct {
 	Now              func() time.Time
 	DisableAutoPin   bool
 	ExternalJobs     <-chan []JobObservation
+	ExpectedRevision *uint64
+	AffectedNodes    []string
+	WakeRef          string
+	Source           string
+	AllowedNodeIDs   []string
 }
 
 func RunWithOptions(ctx context.Context, dir string, g Graph, evaluatorPin string, trial Trial, opts ...RunOptions) (report Report, err error) {
@@ -98,6 +107,16 @@ func RunWithOptions(ctx context.Context, dir string, g Graph, evaluatorPin strin
 			return report, bErr
 		}
 		return rep, ErrCampaignPaused
+	}
+	if opt.ExpectedRevision != nil && *opt.ExpectedRevision != meta.Revision {
+		rep, _, _, bErr := buildReport(dir, meta, store.Slots(), staging, stats, journal, opt.SortBy, opt.SortDesc, g.Policy == nil && !opt.hasExtendedBehavior())
+		if bErr != nil {
+			return report, bErr
+		}
+		return rep, fmt.Errorf("%w: dispatch revision %d != current revision %d", ErrStaleRevision, *opt.ExpectedRevision, meta.Revision)
+	}
+	if strings.TrimSpace(opt.WakeRef) != "" {
+		meta.LastWakeRef = strings.TrimSpace(opt.WakeRef)
 	}
 
 	rx := &receiver{dir: dir, trial: trial, graph: &meta.Graph}
@@ -206,7 +225,9 @@ func runSerialLoop(
 		}
 		slots := map[string]ada.OutboxSlot{}
 		for _, s := range store.Slots() {
-			slots[s.SlotName] = s
+			if s.ActionKind == "" || s.ActionKind == "trial" {
+				slots[s.SlotName] = s
+			}
 		}
 		_, entryMap, _, err := buildReport(dir, *meta, store.Slots(), *staging, stats, *journal, opt.SortBy, opt.SortDesc, legacyMode)
 		if err != nil {
@@ -231,6 +252,12 @@ func runSerialLoop(
 				continue
 			}
 			if _, isRetired := meta.RetiredNodes[n.ID]; isRetired {
+				continue
+			}
+			if !started && len(opt.AffectedNodes) > 0 && !slices.Contains(opt.AffectedNodes, n.ID) {
+				continue
+			}
+			if len(opt.AllowedNodeIDs) > 0 && !slices.Contains(opt.AllowedNodeIDs, n.ID) {
 				continue
 			}
 			inputs, inputPins, missing, edgeWhys, err := evaluateNodeEdges(meta.Graph, n, entryMap, *staging)
@@ -449,7 +476,9 @@ func runConcurrentLoop(
 		}
 		slots := map[string]ada.OutboxSlot{}
 		for _, s := range store.Slots() {
-			slots[s.SlotName] = s
+			if s.ActionKind == "" || s.ActionKind == "trial" {
+				slots[s.SlotName] = s
+			}
 		}
 		_, entryMap, _, err := buildReportWithRunning(dir, *meta, store.Slots(), *staging, stats, *journal, opt.SortBy, opt.SortDesc, legacyMode, inFlight)
 		if err != nil {
@@ -468,6 +497,9 @@ func runConcurrentLoop(
 			if inFlight[n.ID] {
 				continue
 			}
+			if len(opt.AllowedNodeIDs) > 0 && !slices.Contains(opt.AllowedNodeIDs, n.ID) {
+				continue
+			}
 			slot, started := slots[n.ID]
 			if started && slot.Status != ada.SlotPlanned {
 				continue
@@ -476,6 +508,9 @@ func runConcurrentLoop(
 				continue
 			}
 			if _, isRetired := meta.RetiredNodes[n.ID]; isRetired {
+				continue
+			}
+			if !started && len(opt.AffectedNodes) > 0 && !slices.Contains(opt.AffectedNodes, n.ID) {
 				continue
 			}
 			inputs, inputPins, missing, edgeWhys, err := evaluateNodeEdges(meta.Graph, n, entryMap, *staging)
@@ -760,7 +795,7 @@ func handleAppliedResult(
 	inputPins []string,
 	inFlight map[string]bool,
 ) error {
-	r, _, rErr := rx.read(op)
+	r, receiptRef, rErr := rx.read(op)
 	if rErr != nil {
 		return nil
 	}
@@ -877,6 +912,20 @@ func handleAppliedResult(
 			return fmt.Errorf("%w: after dynamic revision %d", ErrInjectedCrash, meta.Revision)
 		}
 	}
+	tr := meta.NodeTraces[n.ID]
+	tr.Source = firstNonEmpty(opt.Source, tr.Source, n.Origin, meta.Policy.Origin, "tatrix")
+	tr.WakeRef = firstNonEmpty(opt.WakeRef, meta.LastWakeRef, tr.WakeRef)
+	tr.Revision = meta.Revision
+	if r.Decision != "" {
+		tr.Decision = r.Decision
+	}
+	tr.OperationID = op
+	tr.ResultRef = receiptRef
+	tr.ResultSummary = fmt.Sprintf("decision=%s receipt=%s", r.Decision, receiptRef)
+	if rb := firstNonEmpty(r.RollbackRef, r.VerifiedFallback, n.RollbackPath, n.Fallback); rb != "" {
+		tr.RollbackRef = rb
+	}
+	meta.NodeTraces[n.ID] = tr
 	meta.SettledPostProcessed[n.ID] = true
 	_ = saveMeta(dir, *meta)
 	return nil
@@ -904,7 +953,9 @@ func reconcilePendingPostSettled(
 	}
 	slots := map[string]ada.OutboxSlot{}
 	for _, s := range store.Slots() {
-		slots[s.SlotName] = s
+		if s.ActionKind == "" || s.ActionKind == "trial" {
+			slots[s.SlotName] = s
+		}
 	}
 	metaDirty := false
 	for _, n := range order {
@@ -1159,7 +1210,9 @@ func buildReportWithRunning(
 	}
 	slots := map[string]ada.OutboxSlot{}
 	for _, s := range slotsList {
-		slots[s.SlotName] = s
+		if s.ActionKind == "" || s.ActionKind == "trial" {
+			slots[s.SlotName] = s
+		}
 	}
 	rx := &receiver{dir: dir, graph: &meta.Graph}
 	usable := map[string]Input{}

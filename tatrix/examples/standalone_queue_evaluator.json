@@ -1,0 +1,16 @@
+{
+  "evaluator_selector": "local_queue_policy_v1",
+  "evaluator_revision": "v1",
+  "control_policy": "fifo",
+  "primary_metric": "deadline_miss_rate_bps",
+  "metric_direction": "minimize",
+  "budget_millicents": 100,
+  "timeout_sec": 30,
+  "workload_path": "standalone_queue_workload.json",
+  "candidate_policies": {
+    "queue-slack-first": "least_slack_first",
+    "queue-slack-first.confirm": "least_slack_first",
+    "queue-batch-hedge": "longest_job_first_bad_branch",
+    "queue-batch-hedge.confirm": "longest_job_first_bad_branch"
+  }
+}

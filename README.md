@@ -38,7 +38,7 @@ make -C ada verify
 
 Pass `-state-dir /tmp/ada-state` to persist `mater/memory.FileStore` generations, `DurableStore` obligation state, and live adapter SQLite WAL databases atomically on disk across restarts.
 
-[go.mod](go.mod) pins published Catena release tags (`mater v0.3.0`, `memoria v0.2.0`, `memoria/mater v0.3.0`, `eventum v0.3.0`, `nectere/v2 v2.4.0`) with zero local replacements. Neither `mater` nor `memoria` imports Ada, and `mater` stays zero-dependency stdlib Go.
+[go.mod](go.mod) pins published Catena modules (`ada-conversation v0.2.0`, `eventum v0.5.0`, `mater v0.4.0`, `memoria/mater v0.3.0`, `nectere/v2 v2.7.0`, `pgwire v0.1.1`, `nexum/v3 v3.11.0`) with zero local replacements. Neither `mater` nor `memoria` imports Ada, and `mater` stays zero-dependency stdlib Go.
 
 ## Architecture
 
@@ -52,7 +52,7 @@ Pass `-state-dir /tmp/ada-state` to persist `mater/memory.FileStore` generations
 | Live Nectere Adapter | [adapters/nectere/nectere.go](adapters/nectere/nectere.go), [adapters/nectere/nectere_test.go](adapters/nectere/nectere_test.go) | Live `ada.Receiver` + read-only `mater/memory.PagedSource` backed directly by Nectere's public `github.com/WillBeebe/nectere/v2/turnloopapi` (`OutboxStore` with Fari-validated `DecisionSnapshot`/`DecisionBatch`/`Action`/`ActionResult`, composite `(decision_id, action_id)` PK lookup, native `DecisionSettled` vocabulary, and real `ReviewHost` authenticated `/api/review-port/*` server). |
 | Tatrix Nectere Loopback Bridge | [adapters/tatrix/client.go](adapters/tatrix/client.go), [adapters/tatrix/feed.go](adapters/tatrix/feed.go), [adapters/tatrix/ledger.go](adapters/tatrix/ledger.go), [adapters/tatrix/verify.go](adapters/tatrix/verify.go), [adapters/tatrix/handoff.go](adapters/tatrix/handoff.go) | Authenticated loopback-only HTTP client (`127.0.0.1` / `localhost` / `[::1]`) to Nectere's durable every-job completion feed (persistent replay cursor, strict `coding`/`eval`/`doc` exclusion) and managed `10% -> 100%` rollout coordinator (pre-launch GET reconciliation, staged `paused`/`0%` creation with exact stored-config & product-scope verification before activating `10%` and re-verifying, ownership-gated scoped evaluation, 5 independent stage receipts, and selective rollback/supersession) with zero `go.mod` replace directives. |
 | Conformance Suite | [conformance_test.go](conformance_test.go), [view_test.go](view_test.go) | Executes all **53** `mater/contracttest` checks (`Compatibility` 3, `Recovery` R01–R20, `Projections` P01–P04, `Operations` O01–O12, `Memory` M01–M14 against both in-memory `Store` and atomic disk `FileStore` with reopen) plus crash-recovery, `BudgetLedger.Restore`, `ShadowRecorder`, revocation, and model-swap tests under `-race`. |
-| CLI | [cmd/ada/main.go](cmd/ada/main.go), [cmd/ada/adapters.go](cmd/ada/adapters.go), [cmd/ada/tatrix.go](cmd/ada/tatrix.go) | Supports `-mode=demo\|wake\|watch\|conformance\|eventum\|nectere\|adapters\|tatrix`, Tatrix operations (`plan\|run\|status\|why\|pause\|resume\|import-evidence\|rollback\|watch-jobs`), `-receipt=true\|false`, and optional `-state-dir`. |
+| CLI | [cmd/ada/main.go](cmd/ada/main.go), [cmd/ada/adapters.go](cmd/ada/adapters.go), [cmd/ada/tatrix.go](cmd/ada/tatrix.go), [cmd/ada/conversation.go](cmd/ada/conversation.go) | Supports `-mode=demo\|wake\|watch\|conformance\|eventum\|nectere\|adapters\|tatrix\|conversation`, Tatrix operations (`plan\|run\|status\|why\|pause\|resume\|import-evidence\|rollback\|watch-jobs`), `-receipt=true\|false`, and optional `-state-dir`. |
 
 ## Demo output (`-mode=demo`)
 

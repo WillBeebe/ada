@@ -1,0 +1,35 @@
+{
+  "schema": "catena.standalone-queue-workload/v1",
+  "synthetic": true,
+  "description": "Deterministic integer-ms synthetic queue workload with disjoint dev and holdout splits. Non-preemptive single-server expected misses: least_slack_first=0/12 (0 bps) < fifo=5/12 (4166 bps) < longest_job_first=8/12 (6666 bps).",
+  "splits": {
+    "dev": [
+      {"job_id": "dev-01", "arrival_ms": 0,  "work_ms": 20, "deadline_ms": 30,  "priority": 3},
+      {"job_id": "dev-02", "arrival_ms": 0,  "work_ms": 20, "deadline_ms": 55,  "priority": 3},
+      {"job_id": "dev-03", "arrival_ms": 0,  "work_ms": 20, "deadline_ms": 80,  "priority": 3},
+      {"job_id": "dev-04", "arrival_ms": 0,  "work_ms": 85, "deadline_ms": 320, "priority": 1},
+      {"job_id": "dev-05", "arrival_ms": 5,  "work_ms": 20, "deadline_ms": 105, "priority": 2},
+      {"job_id": "dev-06", "arrival_ms": 10, "work_ms": 80, "deadline_ms": 400, "priority": 1},
+      {"job_id": "dev-07", "arrival_ms": 15, "work_ms": 20, "deadline_ms": 130, "priority": 2},
+      {"job_id": "dev-08", "arrival_ms": 20, "work_ms": 20, "deadline_ms": 155, "priority": 2},
+      {"job_id": "dev-09", "arrival_ms": 25, "work_ms": 75, "deadline_ms": 470, "priority": 1},
+      {"job_id": "dev-10", "arrival_ms": 30, "work_ms": 20, "deadline_ms": 180, "priority": 2},
+      {"job_id": "dev-11", "arrival_ms": 35, "work_ms": 20, "deadline_ms": 205, "priority": 2},
+      {"job_id": "dev-12", "arrival_ms": 40, "work_ms": 70, "deadline_ms": 540, "priority": 1}
+    ],
+    "holdout": [
+      {"job_id": "hold-01", "arrival_ms": 0,  "work_ms": 25, "deadline_ms": 35,  "priority": 3},
+      {"job_id": "hold-02", "arrival_ms": 0,  "work_ms": 25, "deadline_ms": 65,  "priority": 3},
+      {"job_id": "hold-03", "arrival_ms": 0,  "work_ms": 25, "deadline_ms": 95,  "priority": 3},
+      {"job_id": "hold-04", "arrival_ms": 0,  "work_ms": 95, "deadline_ms": 360, "priority": 1},
+      {"job_id": "hold-05", "arrival_ms": 5,  "work_ms": 25, "deadline_ms": 125, "priority": 2},
+      {"job_id": "hold-06", "arrival_ms": 10, "work_ms": 90, "deadline_ms": 460, "priority": 1},
+      {"job_id": "hold-07", "arrival_ms": 15, "work_ms": 25, "deadline_ms": 155, "priority": 2},
+      {"job_id": "hold-08", "arrival_ms": 20, "work_ms": 25, "deadline_ms": 185, "priority": 2},
+      {"job_id": "hold-09", "arrival_ms": 25, "work_ms": 85, "deadline_ms": 550, "priority": 1},
+      {"job_id": "hold-10", "arrival_ms": 30, "work_ms": 25, "deadline_ms": 215, "priority": 2},
+      {"job_id": "hold-11", "arrival_ms": 35, "work_ms": 25, "deadline_ms": 245, "priority": 2},
+      {"job_id": "hold-12", "arrival_ms": 40, "work_ms": 80, "deadline_ms": 640, "priority": 1}
+    ]
+  }
+}

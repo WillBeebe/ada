@@ -1,6 +1,7 @@
 package tatrix
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+
+	"github.com/WillBeebe/mater/checkpoint"
+	"github.com/WillBeebe/pgwire/cas/wal"
 )
 
 var ErrCASConflict = errors.New("tatrix: CAS version conflict on candidate index")
@@ -51,8 +56,24 @@ type StagingIndex struct {
 }
 
 // CASStore manages persistent CAS candidate pinning under <dir>/cas.
+//
+// Immutable candidate pin objects stay content-addressed at <dir>/cas/<pinDigest>.json.
+// The mutable StagingIndex is stored either in file mode (<dir>/cas/index.json,
+// default) or via Mater's fenced checkpoint adapter over pgwire/cas.Store
+// (local WAL backend or host-injected cas.Store). Campaign locking (lockDir)
+// remains responsible for all other file state; fenced staging does NOT make
+// the whole supervisor multi-writer safe.
 type CASStore struct {
 	dir string
+
+	mu           sync.Mutex
+	cfg          CASStoreConfig
+	hasCfg       bool
+	customWALDir bool
+	closed       bool
+	ownedWAL     *wal.CASStore
+	ckpt         *checkpoint.Store
+	lease        *checkpoint.Lease
 }
 
 func NewCASStore(baseDir string) *CASStore {
@@ -67,34 +88,19 @@ func (c *CASStore) objectPath(pinDigest string) string {
 	return filepath.Join(c.dir, pinDigest+".json")
 }
 
-// LoadOrInit loads existing StagingIndex or initializes with frozen control baseline.
-func (c *CASStore) LoadOrInit(controlDigest string) (StagingIndex, error) {
-	if err := os.MkdirAll(c.dir, 0700); err != nil {
-		return StagingIndex{}, err
+func normalizeStagingIndex(idx *StagingIndex) {
+	if idx.Pins == nil {
+		idx.Pins = map[string]CandidatePin{}
 	}
-	b, err := os.ReadFile(c.indexPath())
-	if err == nil {
-		var idx StagingIndex
-		if err := json.Unmarshal(b, &idx); err != nil {
-			return StagingIndex{}, fmt.Errorf("tatrix: corrupt cas index: %w", err)
-		}
-		if idx.ControlDigest != "" && controlDigest != "" && idx.ControlDigest != controlDigest {
-			return StagingIndex{}, fmt.Errorf("tatrix: frozen control digest mutated: %s != %s", controlDigest, idx.ControlDigest)
-		}
-		if idx.Pins == nil {
-			idx.Pins = map[string]CandidatePin{}
-		}
-		if idx.StaleNodes == nil {
-			idx.StaleNodes = map[string]string{}
-		}
-		if idx.RolledBackPins == nil {
-			idx.RolledBackPins = map[string]string{}
-		}
-		return idx, nil
+	if idx.StaleNodes == nil {
+		idx.StaleNodes = map[string]string{}
 	}
-	if !os.IsNotExist(err) {
-		return StagingIndex{}, err
+	if idx.RolledBackPins == nil {
+		idx.RolledBackPins = map[string]string{}
 	}
+}
+
+func newControlBaseline(controlDigest string) (StagingIndex, CandidatePin) {
 	ctrlPinDigest := computePinDigest("control", controlDigest, "", nil, nil)
 	ctrlPin := CandidatePin{
 		PinDigest:     ctrlPinDigest,
@@ -113,15 +119,57 @@ func (c *CASStore) LoadOrInit(controlDigest string) (StagingIndex, error) {
 		StaleNodes:     map[string]string{},
 		RolledBackPins: map[string]string{},
 	}
-	if err := c.persist(idx, &ctrlPin); err != nil {
+	return idx, ctrlPin
+}
+
+// LoadOrInit loads existing StagingIndex or initializes with frozen control baseline.
+func (c *CASStore) LoadOrInit(controlDigest string) (StagingIndex, error) {
+	if err := os.MkdirAll(c.dir, 0700); err != nil {
+		return StagingIndex{}, err
+	}
+	if err := c.requireNoPendingAmbiguousWrite(); err != nil {
+		return StagingIndex{}, err
+	}
+	backend, err := c.Backend()
+	if err != nil {
+		return StagingIndex{}, err
+	}
+	if backend != StagingBackendFile {
+		idx, _, err := c.loadOrInitFenced(context.Background(), controlDigest)
+		return idx, err
+	}
+	return c.loadOrInitFile(controlDigest)
+}
+
+func (c *CASStore) loadOrInitFile(controlDigest string) (StagingIndex, error) {
+	if err := os.MkdirAll(c.dir, 0700); err != nil {
+		return StagingIndex{}, err
+	}
+	b, err := os.ReadFile(c.indexPath())
+	if err == nil {
+		var idx StagingIndex
+		if err := json.Unmarshal(b, &idx); err != nil {
+			return StagingIndex{}, fmt.Errorf("tatrix: corrupt cas index: %w", err)
+		}
+		if idx.ControlDigest != "" && controlDigest != "" && idx.ControlDigest != controlDigest {
+			return StagingIndex{}, fmt.Errorf("tatrix: frozen control digest mutated: %s != %s", controlDigest, idx.ControlDigest)
+		}
+		normalizeStagingIndex(&idx)
+		return idx, nil
+	}
+	if !os.IsNotExist(err) {
+		return StagingIndex{}, err
+	}
+	idx, ctrlPin := newControlBaseline(controlDigest)
+	if err := c.persistFile(idx, &ctrlPin); err != nil {
 		return StagingIndex{}, err
 	}
 	return idx, nil
 }
 
-func (c *CASStore) persist(idx StagingIndex, obj *CandidatePin) error {
+func (c *CASStore) persistFile(idx StagingIndex, obj *CandidatePin) error {
 	if obj != nil {
-		if err := save(c.objectPath(obj.PinDigest), obj); err != nil {
+		if _, err := writeAndVerifyPinObject(c.dir, *obj); err != nil {
 			return err
 		}
 	}
@@ -166,18 +214,47 @@ func (c *CASStore) PinCandidateWithPatchCAS(
 	patchDigest string,
 	combinedFromPins []string,
 ) (StagingIndex, CandidatePin, error) {
-	idx, err := c.LoadOrInit("")
+	if err := c.requireNoPendingAmbiguousWrite(); err != nil {
+		return StagingIndex{}, CandidatePin{}, err
+	}
+	backend, err := c.Backend()
+	if err != nil {
+		return StagingIndex{}, CandidatePin{}, err
+	}
+	if backend != StagingBackendFile {
+		return c.pinCandidateWithPatchFenced(context.Background(), expectedVersion, n, parentPinDigest, candidateName, patchDigest, combinedFromPins)
+	}
+	idx, err := c.loadOrInitFile("")
 	if err != nil {
 		return idx, CandidatePin{}, err
 	}
+	nextIdx, pin, mutated, err := preparePinTransition(idx, expectedVersion, n, parentPinDigest, candidateName, patchDigest, combinedFromPins)
+	if err != nil || !mutated {
+		return nextIdx, pin, err
+	}
+	if err := c.persistFile(nextIdx, &pin); err != nil {
+		return nextIdx, CandidatePin{}, err
+	}
+	return nextIdx, pin, nil
+}
+
+func preparePinTransition(
+	idx StagingIndex,
+	expectedVersion uint64,
+	n Node,
+	parentPinDigest string,
+	candidateName string,
+	patchDigest string,
+	combinedFromPins []string,
+) (StagingIndex, CandidatePin, bool, error) {
 	if idx.Version != expectedVersion {
-		return idx, CandidatePin{}, fmt.Errorf("%w: expected v%d got v%d", ErrCASConflict, expectedVersion, idx.Version)
+		return idx, CandidatePin{}, false, fmt.Errorf("%w: expected v%d got v%d", ErrCASConflict, expectedVersion, idx.Version)
 	}
 	if parentPinDigest == "" {
 		parentPinDigest = idx.ControlPin
 	}
 	if reason, bad := idx.RolledBackPins[parentPinDigest]; bad {
-		return idx, CandidatePin{}, fmt.Errorf("%w: parent pin %s was rolled back (%s)", ErrRollbackFailed, parentPinDigest, reason)
+		return idx, CandidatePin{}, false, fmt.Errorf("%w: parent pin %s was rolled back (%s)", ErrRollbackFailed, parentPinDigest, reason)
 	}
 	feats := append([]string(nil), n.Features...)
 	if len(feats) == 0 && candidateName != "" {
@@ -186,7 +263,7 @@ func (c *CASStore) PinCandidateWithPatchCAS(
 	slices.Sort(feats)
 	pinDigest := computePinDigestWithPatch(n.ID, idx.ControlDigest, parentPinDigest, patchDigest, feats, combinedFromPins)
 	if existing, ok := idx.Pins[pinDigest]; ok && existing.Status != PinRolledBack {
-		return idx, existing, nil
+		return idx, existing, false, nil
 	}
 	nextVer := idx.Version + 1
 	pin := CandidatePin{
@@ -205,32 +282,66 @@ func (c *CASStore) PinCandidateWithPatchCAS(
 	}
 	idx.Version = nextVer
 	idx.Pins[pinDigest] = pin
-	if err := c.persist(idx, &pin); err != nil {
-		return idx, CandidatePin{}, err
-	}
-	return idx, pin, nil
+	return idx, pin, true, nil
 }
 
 // AdoptCAS promotes a staged pin to active, enforcing the combined-feature check:
 // divergent sibling wins or overlapping features require an explicit combined test
 // citing both pins rather than last-writer-wins silent overwrites.
 func (c *CASStore) AdoptCAS(expectedVersion uint64, pinDigest string) (StagingIndex, CandidatePin, error) {
-	idx, err := c.LoadOrInit("")
+	if err := c.requireNoPendingAmbiguousWrite(); err != nil {
+		return StagingIndex{}, CandidatePin{}, err
+	}
+	backend, err := c.Backend()
+	if err != nil {
+		return StagingIndex{}, CandidatePin{}, err
+	}
+	if backend != StagingBackendFile {
+		return c.adoptFenced(context.Background(), expectedVersion, pinDigest)
+	}
+	idx, err := c.loadOrInitFile("")
 	if err != nil {
 		return idx, CandidatePin{}, err
 	}
+	nextIdx, pin, superseded, err := prepareAdoptTransition(idx, expectedVersion, pinDigest)
+	if err != nil {
+		return idx, CandidatePin{}, err
+	}
+	if _, err := verifyPinObjectOnDisk(c.dir, pin); err != nil {
+		return idx, CandidatePin{}, err
+	}
+	for _, sp := range superseded {
+		if _, err := verifyPinObjectOnDisk(c.dir, sp); err != nil {
+			return idx, CandidatePin{}, err
+		}
+	}
+	for _, sp := range superseded {
+		if err := save(c.objectPath(sp.PinDigest), sp); err != nil {
+			return nextIdx, CandidatePin{}, err
+		}
+	}
+	if err := save(c.objectPath(pin.PinDigest), pin); err != nil {
+		return nextIdx, CandidatePin{}, err
+	}
+	if err := save(c.indexPath(), nextIdx); err != nil {
+		return nextIdx, CandidatePin{}, err
+	}
+	return nextIdx, pin, nil
+}
+
+func prepareAdoptTransition(idx StagingIndex, expectedVersion uint64, pinDigest string) (StagingIndex, CandidatePin, []CandidatePin, error) {
 	if idx.Version != expectedVersion {
-		return idx, CandidatePin{}, fmt.Errorf("%w: expected v%d got v%d", ErrCASConflict, expectedVersion, idx.Version)
+		return idx, CandidatePin{}, nil, fmt.Errorf("%w: expected v%d got v%d", ErrCASConflict, expectedVersion, idx.Version)
 	}
 	pin, ok := idx.Pins[pinDigest]
 	if !ok {
-		return idx, CandidatePin{}, fmt.Errorf("tatrix: unknown candidate pin %q", pinDigest)
+		return idx, CandidatePin{}, nil, fmt.Errorf("tatrix: unknown candidate pin %q", pinDigest)
 	}
 	if pin.Status == PinRolledBack || idx.RolledBackPins[pinDigest] != "" {
-		return idx, CandidatePin{}, fmt.Errorf("%w: cannot adopt rolled-back pin %s", ErrRollbackFailed, pinDigest)
+		return idx, CandidatePin{}, nil, fmt.Errorf("%w: cannot adopt rolled-back pin %s", ErrRollbackFailed, pinDigest)
 	}
 	if reason, bad := idx.StaleNodes[pin.NodeID]; bad {
-		return idx, CandidatePin{}, fmt.Errorf("%w: node %s is stale (%s)", ErrRollbackFailed, pin.NodeID, reason)
+		return idx, CandidatePin{}, nil, fmt.Errorf("%w: node %s is stale (%s)", ErrRollbackFailed, pin.NodeID, reason)
 	}
 
 	// Detect conflicting/divergent sibling active feature pins that have not been jointly tested.
@@ -256,7 +367,7 @@ func (c *CASStore) AdoptCAS(expectedVersion uint64, pinDigest string) (StagingIn
 	}
 	if len(divergent) > 0 {
 		// Ensure combined test explicitly verified all active divergent sibling features together.
-		return idx, CandidatePin{}, fmt.Errorf(
+		return idx, CandidatePin{}, nil, fmt.Errorf(
 			"%w: staged pin %s (%s) conflicts with active sibling %s (%s); run combined verification first",
 			ErrCombinedTestRequired,
 			pin.PinDigest,
@@ -268,6 +379,7 @@ func (c *CASStore) AdoptCAS(expectedVersion uint64, pinDigest string) (StagingIn
 
 	nextVer := idx.Version + 1
 	// Mark pins that this combined/linearized promotion supersedes.
+	var superseded []CandidatePin
 	newActive := make([]string, 0, len(idx.ActivePins)+1)
 	for _, ap := range idx.ActivePins {
 		if ap == idx.ControlPin {
@@ -278,7 +390,7 @@ func (c *CASStore) AdoptCAS(expectedVersion uint64, pinDigest string) (StagingIn
 		if pin.ParentPinDigest == cur.PinDigest || slices.Contains(pin.CombinedFromPins, cur.PinDigest) {
 			cur.Status = PinSuperseded
 			idx.Pins[ap] = cur
-			_ = save(c.objectPath(ap), cur)
+			superseded = append(superseded, cur)
 			continue
 		}
 		newActive = append(newActive, ap)
@@ -290,13 +402,10 @@ func (c *CASStore) AdoptCAS(expectedVersion uint64, pinDigest string) (StagingIn
 	}
 	idx.ActivePins = newActive
 	idx.Version = nextVer
-	if err := c.persist(idx, &pin); err != nil {
-		return idx, CandidatePin{}, err
-	}
-	return idx, pin, nil
+	return idx, pin, superseded, nil
 }
 
-// CheckRollbackSafe evaluates selective rollback impact without deleting historical receipts.
+// RollbackCAS evaluates selective rollback impact without deleting historical receipts.
 // Restores the target pin's fallback/parent pin, marks only consumers that depended on the
 // rolled-back pin stale, and rejects late results built on superseded/reverted pins.
 func (c *CASStore) RollbackCAS(
@@ -305,12 +414,54 @@ func (c *CASStore) RollbackCAS(
 	reason string,
 	parentEdgesByNode map[string][]string,
 ) (StagingIndex, CandidatePin, []string, error) {
-	idx, err := c.LoadOrInit("")
+	if err := c.requireNoPendingAmbiguousWrite(); err != nil {
+		return StagingIndex{}, CandidatePin{}, nil, err
+	}
+	backend, err := c.Backend()
+	if err != nil {
+		return StagingIndex{}, CandidatePin{}, nil, err
+	}
+	if backend != StagingBackendFile {
+		return c.rollbackFenced(context.Background(), expectedVersion, targetPinOrNode, reason, parentEdgesByNode)
+	}
+	idx, err := c.loadOrInitFile("")
 	if err != nil {
 		return idx, CandidatePin{}, nil, err
 	}
+	nextIdx, target, staleList, updatedPins, err := prepareRollbackTransition(idx, expectedVersion, targetPinOrNode, reason, parentEdgesByNode)
+	if err != nil {
+		return idx, CandidatePin{}, nil, err
+	}
+	if _, err := verifyPinObjectOnDisk(c.dir, target); err != nil {
+		return idx, CandidatePin{}, nil, err
+	}
+	for _, ap := range nextIdx.ActivePins {
+		if p, ok := nextIdx.Pins[ap]; ok {
+			if _, err := verifyPinObjectOnDisk(c.dir, p); err != nil {
+				return idx, CandidatePin{}, nil, err
+			}
+		}
+	}
+	for _, p := range updatedPins {
+		if err := save(c.objectPath(p.PinDigest), p); err != nil {
+			return nextIdx, CandidatePin{}, nil, err
+		}
+	}
+	if err := save(c.indexPath(), nextIdx); err != nil {
+		return nextIdx, CandidatePin{}, nil, err
+	}
+	return nextIdx, target, staleList, nil
+}
+
+func prepareRollbackTransition(
+	idx StagingIndex,
+	expectedVersion uint64,
+	targetPinOrNode string,
+	reason string,
+	parentEdgesByNode map[string][]string,
+) (StagingIndex, CandidatePin, []string, []CandidatePin, error) {
 	if idx.Version != expectedVersion {
-		return idx, CandidatePin{}, nil, fmt.Errorf("%w: expected v%d got v%d", ErrCASConflict, expectedVersion, idx.Version)
+		return idx, CandidatePin{}, nil, nil, fmt.Errorf("%w: expected v%d got v%d", ErrCASConflict, expectedVersion, idx.Version)
 	}
 	if reason == "" {
 		reason = "operator_rollback"
@@ -330,15 +481,16 @@ func (c *CASStore) RollbackCAS(
 		}
 	}
 	if target == nil || target.PinDigest == idx.ControlPin {
-		return idx, CandidatePin{}, nil, fmt.Errorf("%w: no rollbackable pin found for %q", ErrRollbackFailed, targetPinOrNode)
+		return idx, CandidatePin{}, nil, nil, fmt.Errorf("%w: no rollbackable pin found for %q", ErrRollbackFailed, targetPinOrNode)
 	}
 
+	var updatedPins []CandidatePin
 	nextVer := idx.Version + 1
 	target.Status = PinRolledBack
 	target.RollbackReason = reason
 	idx.Pins[target.PinDigest] = *target
 	idx.RolledBackPins[target.PinDigest] = reason
-	_ = save(c.objectPath(target.PinDigest), target)
+	updatedPins = append(updatedPins, *target)
 
 	// Mark any descendant pins referencing target.PinDigest as rolled back/invalidated.
 	invalidatedPins := map[string]bool{target.PinDigest: true}
@@ -355,7 +507,7 @@ func (c *CASStore) RollbackCAS(
 				p.RollbackReason = "ancestor_rolled_back:" + target.PinDigest
 				idx.Pins[digest] = p
 				idx.RolledBackPins[digest] = p.RollbackReason
-				_ = save(c.objectPath(digest), p)
+				updatedPins = append(updatedPins, p)
 				changed = true
 			}
 		}
@@ -381,7 +533,7 @@ func (c *CASStore) RollbackCAS(
 	if rp, ok := idx.Pins[restoreDigest]; ok && rp.Status != PinRolledBack {
 		rp.Status = PinActive
 		idx.Pins[restoreDigest] = rp
-		_ = save(c.objectPath(restoreDigest), rp)
+		updatedPins = append(updatedPins, rp)
 		if !slices.Contains(newActive, restoreDigest) {
 			newActive = append(newActive, restoreDigest)
 		}
@@ -417,15 +569,12 @@ func (c *CASStore) RollbackCAS(
 		}
 	}
 	idx.Version = nextVer
-	if err := c.persist(idx, nil); err != nil {
-		return idx, CandidatePin{}, nil, err
-	}
 	staleList := make([]string, 0, len(staleAdded))
 	for id := range staleAdded {
 		staleList = append(staleList, id)
 	}
 	slices.Sort(staleList)
-	return idx, *target, staleList, nil
+	return idx, *target, staleList, updatedPins, nil
 }
 
 // ValidateLateInput checks whether a result generated for inputPins/candidatePin

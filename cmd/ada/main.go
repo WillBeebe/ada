@@ -1,7 +1,8 @@
 // Command ada runs Catena's Mater host across projection (release reading +
 // pinned Memoria watcher), rebuildable local memory, durable obligation,
 // in-process conformance, live local Eventum/Nectere adapter verification,
-// and Ada Tatrix autonomous experiment supervision modes.
+// Ada Tatrix autonomous experiment supervision, and local Ada Conversation
+// host modes.
 package main
 
 import (
@@ -29,14 +30,16 @@ const (
 )
 
 func main() {
-	mode := flag.String("mode", "demo", "run mode: demo|wake|watch|conformance|eventum|nectere|adapters|tatrix")
-	timeout := flag.Duration("timeout", 10*time.Minute, "Tatrix campaign deadline (0 disables deadline for watch-jobs)")
+	mode := flag.String("mode", "demo", "run mode: demo|wake|watch|conformance|eventum|nectere|adapters|tatrix|conversation")
+	timeout := flag.Duration("timeout", 10*time.Minute, "Tatrix/conversation deadline (0 disables deadline for watch-jobs or conversation serve)")
 	receipt := flag.Bool("receipt", true, "include the synthetic acceptance receipt")
 	var tatrixOpts tatrixCLIOptions
 	bindTatrixFlags(flag.CommandLine, &tatrixOpts)
+	convOpts := defaultConversationCLIOptions()
+	bindConversationFlags(flag.CommandLine, &convOpts)
 	flag.Parse()
 
-	if *mode != "tatrix" {
+	if *mode != "tatrix" && *mode != "conversation" {
 		*timeout = 30 * time.Second
 	}
 	baseCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -49,9 +52,12 @@ func main() {
 	}
 
 	var err error
-	if *mode == "tatrix" {
+	switch *mode {
+	case "tatrix":
 		err = runTatrixArgs(ctx, os.Stdout, tatrixOpts, flag.Args())
-	} else {
+	case "conversation":
+		err = runConversationHost(ctx, os.Stdout, convOpts)
+	default:
 		err = run(ctx, *mode, *receipt, tatrixOpts.StateDir)
 	}
 	if err != nil {
@@ -98,8 +104,10 @@ func runTo(ctx context.Context, out io.Writer, mode string, receipt bool, stateD
 		return runNectereAdapter(ctx, out, stateDir)
 	case "adapters":
 		return runAdapters(ctx, out, stateDir)
+	case "conversation":
+		return runConversationHost(ctx, out, defaultConversationCLIOptions())
 	default:
-		return fmt.Errorf("ada: unknown -mode %q (want demo|wake|watch|conformance|eventum|nectere|adapters|tatrix)", mode)
+		return fmt.Errorf("ada: unknown -mode %q (want demo|wake|watch|conformance|eventum|nectere|adapters|tatrix|conversation)", mode)
 	}
 }
 

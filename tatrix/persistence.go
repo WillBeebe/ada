@@ -16,29 +16,44 @@ import (
 )
 
 type persistentMeta struct {
-	Version              int                   `json:"version"`
-	Campaign             string                `json:"campaign"`
-	EvaluatorPin         string                `json:"evaluator_pin"`
-	SeedPin              string                `json:"seed_pin"`
-	ScopeSubject         string                `json:"scope_subject"`
-	TotalBudget          int64                 `json:"total_budget"`
-	Revision             uint64                `json:"revision"`
-	Paused               bool                  `json:"paused,omitempty"`
-	PauseWhy             string                `json:"pause_why,omitempty"`
-	Graph                Graph                 `json:"graph"`
-	Policy               StandingAuthorization `json:"policy"`
-	LastEvalEvidence     map[string]uint64     `json:"last_eval_evidence,omitempty"`
-	SpendUsedMillicents  uint64                `json:"spend_used_millicents"`
-	ReservedSpend        map[string]uint64     `json:"reserved_spend,omitempty"`
-	DelegationStates     map[string]string     `json:"delegation_states,omitempty"`
-	Observations         []JobObservation      `json:"observations,omitempty"`
-	InputPinsByNode      map[string][]string   `json:"input_pins_by_node,omitempty"`
-	EntryWhy             map[string]string     `json:"entry_why,omitempty"`
-	EntryNextAction      map[string]string     `json:"entry_next_action,omitempty"`
-	EntryCandidatePins   map[string]string     `json:"entry_candidate_pins,omitempty"`
-	EntrySpend           map[string]uint64     `json:"entry_spend,omitempty"`
-	SettledPostProcessed map[string]bool       `json:"settled_post_processed,omitempty"`
-	RetiredNodes         map[string]string     `json:"retired_nodes,omitempty"`
+	Version              int                        `json:"version"`
+	Campaign             string                     `json:"campaign"`
+	EvaluatorPin         string                     `json:"evaluator_pin"`
+	SeedPin              string                     `json:"seed_pin"`
+	ScopeSubject         string                     `json:"scope_subject"`
+	TotalBudget          int64                      `json:"total_budget"`
+	Revision             uint64                     `json:"revision"`
+	Paused               bool                       `json:"paused,omitempty"`
+	PauseWhy             string                     `json:"pause_why,omitempty"`
+	Graph                Graph                      `json:"graph"`
+	Policy               StandingAuthorization      `json:"policy"`
+	LastEvalEvidence     map[string]uint64          `json:"last_eval_evidence,omitempty"`
+	SpendUsedMillicents  uint64                     `json:"spend_used_millicents"`
+	ReservedSpend        map[string]uint64          `json:"reserved_spend,omitempty"`
+	DelegationStates     map[string]string          `json:"delegation_states,omitempty"`
+	Observations         []JobObservation           `json:"observations,omitempty"`
+	InputPinsByNode      map[string][]string        `json:"input_pins_by_node,omitempty"`
+	EntryWhy             map[string]string          `json:"entry_why,omitempty"`
+	EntryNextAction      map[string]string          `json:"entry_next_action,omitempty"`
+	EntryCandidatePins   map[string]string          `json:"entry_candidate_pins,omitempty"`
+	EntrySpend           map[string]uint64          `json:"entry_spend,omitempty"`
+	SettledPostProcessed map[string]bool            `json:"settled_post_processed,omitempty"`
+	RetiredNodes         map[string]string          `json:"retired_nodes,omitempty"`
+	LastWakeRef          string                     `json:"last_wake_ref,omitempty"`
+	NodeTraces           map[string]NodeTraceRecord `json:"node_traces,omitempty"`
+}
+
+// NodeTraceRecord records receipt-driven wake, source, revision, decision,
+// operation, result, and rollback provenance for a Tatrix node inside tatrix_state.json.
+type NodeTraceRecord struct {
+	Source        string `json:"source,omitempty"`
+	WakeRef       string `json:"wake_ref,omitempty"`
+	Revision      uint64 `json:"revision,omitempty"`
+	Decision      string `json:"decision,omitempty"`
+	OperationID   string `json:"operation_id,omitempty"`
+	ResultRef     string `json:"result_ref,omitempty"`
+	ResultSummary string `json:"result_summary,omitempty"`
+	RollbackRef   string `json:"rollback_ref,omitempty"`
 }
 
 const (
@@ -92,6 +107,9 @@ func ensureMetaMaps(m *persistentMeta) {
 	}
 	if m.RetiredNodes == nil {
 		m.RetiredNodes = map[string]string{}
+	}
+	if m.NodeTraces == nil {
+		m.NodeTraces = map[string]NodeTraceRecord{}
 	}
 }
 

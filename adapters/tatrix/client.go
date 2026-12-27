@@ -24,23 +24,35 @@ import (
 )
 
 const (
-	// Completion feed source kinds separating product traffic from internal work.
-	SourceKindProduct = "product"
-	SourceKindCoding  = "coding"
-	SourceKindEval    = "eval"
-	SourceKindDoc     = "doc"
+	// Completion feed source kinds separating product/coding traffic from internal work.
+	SourceKindProduct    = "product"
+	SourceKindCoding     = "coding"
+	SourceKindEval       = "eval"
+	SourceKindDoc        = "doc"
+	SourceKindTatrixSelf = "tatrix_self"
 
 	// ManagedByTatrix identifies experiments governed by Ada Tatrix standing authorization.
 	ManagedByTatrix = "tatrix"
 
 	// Independent rollout lifecycle stages (each requires its own confirmation receipt).
-	StageRegistration   = "registration"
-	StageTrafficRamp    = "traffic_ramp"
-	StageBakeGraduation = "bake_graduation"
-	StageCodeFold       = "code_fold"
-	StageFlagCleanup    = "flag_cleanup"
-	StageInconclusive   = "inconclusive"
-	StageRollback       = "rollback"
+	StageRegistration     = "registration"
+	StageOwnershipHandoff = "ownership_handoff"
+	StageTrafficRamp      = "traffic_ramp"
+	StageBakeGraduation   = "bake_graduation"
+	StageCodeFold         = "code_fold"
+	StageFlagCleanup      = "flag_cleanup"
+	StageInconclusive     = "inconclusive"
+	StageRollback         = "rollback"
+
+	// Ownership modes aligned with catena.experiment-profile/v1.
+	OwnershipModeObserveOnly     = "observe_only"
+	OwnershipModeHandoffPending  = "handoff_pending"
+	OwnershipModeManagedTatrix   = "managed_tatrix"
+	OwnershipModeNewStagedLaunch = "new_staged_launch"
+
+	// Acquisition modes distinguish newly launched experiments from explicitly handed-off existing studies.
+	AcquisitionModeLaunch  = "launch"
+	AcquisitionModeHandoff = "handoff"
 
 	// Nectere experiment lifecycle states.
 	StateDraft                      = "draft"
@@ -398,6 +410,31 @@ type ExperimentEvaluation struct {
 	EpochDriftWarning     bool     `json:"epoch_drift_warning"`
 }
 
+// ScheduledExperimentEntry mirrors Nectere's decisions.ScheduledExperimentEntry JSON schema.
+type ScheduledExperimentEntry struct {
+	ExperimentID   string `json:"experiment_id"`
+	FlagKey        string `json:"flag_key"`
+	Layer          string `json:"layer"`
+	LayerMode      string `json:"layer_mode"`
+	State          string `json:"state"`
+	PrimaryMetric  string `json:"primary_metric"`
+	Reason         string `json:"reason"`
+	ScheduleSHA256 string `json:"schedule_sha256"`
+	Description    string `json:"description"`
+	WindowStartSec uint64 `json:"window_start_sec"`
+	WindowEndSec   uint64 `json:"window_end_sec"`
+	TreatmentPct   int    `json:"treatment_pct"`
+	BucketStart    int    `json:"bucket_start"`
+	BucketEnd      int    `json:"bucket_end"`
+}
+
+// ScheduleResponse matches GET /api/telemetry/experiments/schedule.
+type ScheduleResponse struct {
+	ScheduleSHA256 string                     `json:"schedule_sha256"`
+	NowUTC         string                     `json:"now_utc"`
+	Experiments    []ScheduledExperimentEntry `json:"experiments"`
+}
+
 // ExperimentUpsertRequest matches Nectere's strict DisallowUnknownFields() POST /api/telemetry/experiments body.
 type ExperimentUpsertRequest struct {
 	ExperimentID      string            `json:"experiment_id"`
@@ -546,13 +583,38 @@ func (c *Client) UpsertExperiment(ctx context.Context, req ExperimentUpsertReque
 
 // GetExperiment fetches full live state, evaluation, transitions, open gaps, and policy for experimentID.
 func (c *Client) GetExperiment(ctx context.Context, experimentID string) (ExperimentStatusResponse, error) {
+	resp, _, err := c.GetExperimentRaw(ctx, experimentID)
+	return resp, err
+}
+
+// GetExperimentRaw fetches full live state along with the exact raw JSON bytes
+// returned by GET /api/telemetry/experiments/{id} for digest pinning and
+// read-only pilot/shadow assessment.
+func (c *Client) GetExperimentRaw(ctx context.Context, experimentID string) (ExperimentStatusResponse, []byte, error) {
 	id := strings.TrimSpace(experimentID)
 	if id == "" {
-		return ExperimentStatusResponse{}, errors.New("tatrix-adapter: experiment_id is required")
+		return ExperimentStatusResponse{}, nil, errors.New("tatrix-adapter: experiment_id is required")
+	}
+	path := "/api/telemetry/experiments/" + url.PathEscape(id)
+	raw, err := c.doRaw(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return ExperimentStatusResponse{}, nil, err
 	}
 	var resp ExperimentStatusResponse
-	if err := c.doJSON(ctx, http.MethodGet, "/api/telemetry/experiments/"+url.PathEscape(id), nil, &resp); err != nil {
-		return ExperimentStatusResponse{}, err
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			return ExperimentStatusResponse{}, nil, fmt.Errorf("tatrix-adapter: decode %s %s response: %w", http.MethodGet, path, err)
+		}
+	}
+	return resp, raw, nil
+}
+
+// GetExperimentSchedule fetches Nectere's compiled declarative Fari schedule via
+// GET /api/telemetry/experiments/schedule (read-only; declarative intent only).
+func (c *Client) GetExperimentSchedule(ctx context.Context) (ScheduleResponse, error) {
+	var resp ScheduleResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/api/telemetry/experiments/schedule", nil, &resp); err != nil {
+		return ScheduleResponse{}, err
 	}
 	return resp, nil
 }
@@ -624,9 +686,9 @@ func (c *Client) BumpRuntimeEpoch(ctx context.Context, req EpochBumpRequest) (Ep
 	return resp, nil
 }
 
-func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, dst any) error {
+func (c *Client) doRaw(ctx context.Context, method, path string, reqBody any) ([]byte, error) {
 	if c == nil {
-		return errors.New("tatrix-adapter: nil client")
+		return nil, errors.New("tatrix-adapter: nil client")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -635,13 +697,13 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, dst a
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
 		if err != nil {
-			return fmt.Errorf("tatrix-adapter: marshal %s %s: %w", method, path, err)
+			return nil, fmt.Errorf("tatrix-adapter: marshal %s %s: %w", method, path, err)
 		}
 		bodyReader = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
 	if err != nil {
-		return fmt.Errorf("tatrix-adapter: build request %s %s: %w", method, path, err)
+		return nil, fmt.Errorf("tatrix-adapter: build request %s %s: %w", method, path, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("X-Sidecar-Token", c.token)
@@ -651,16 +713,16 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, dst a
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("tatrix-adapter: %s %s: %w", method, path, err)
+		return nil, fmt.Errorf("tatrix-adapter: %s %s: %w", method, path, err)
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		return fmt.Errorf("tatrix-adapter: read %s %s response: %w", method, path, err)
+		return nil, fmt.Errorf("tatrix-adapter: read %s %s response: %w", method, path, err)
 	}
 	if len(raw) > maxResponseBytes {
-		return fmt.Errorf("tatrix-adapter: %s %s response exceeded %d bytes", method, path, maxResponseBytes)
+		return nil, fmt.Errorf("tatrix-adapter: %s %s response exceeded %d bytes", method, path, maxResponseBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := strings.TrimSpace(string(raw))
@@ -675,12 +737,20 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, dst a
 				msg = errObj.Message
 			}
 		}
-		return &APIError{
+		return nil, &APIError{
 			StatusCode: resp.StatusCode,
 			Method:     method,
 			Path:       path,
 			Message:    msg,
 		}
+	}
+	return raw, nil
+}
+
+func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, dst any) error {
+	raw, err := c.doRaw(ctx, method, path, reqBody)
+	if err != nil {
+		return err
 	}
 	if dst == nil || len(bytes.TrimSpace(raw)) == 0 {
 		return nil

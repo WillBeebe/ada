@@ -185,22 +185,31 @@ type TreeNode struct {
 
 // WhyExplanation answers why a node exists, blocked, selected, or retired.
 type WhyExplanation struct {
-	NodeID           string            `json:"node_id"`
-	Status           string            `json:"status"`
-	Origin           string            `json:"origin"`
-	Creator          string            `json:"creator,omitempty"`
-	PolicyRev        uint32            `json:"policy_rev,omitempty"`
-	Hypothesis       string            `json:"hypothesis,omitempty"`
-	Comparator       string            `json:"comparator,omitempty"`
-	PrimaryMetric    string            `json:"primary_metric,omitempty"`
-	EdgeChecks       []EdgeCheckDetail `json:"edge_checks,omitempty"`
-	StandingAuth     string            `json:"standing_auth"`
-	AdvisorHistory   []JournalEvent    `json:"advisor_history,omitempty"`
-	DelegationStatus string            `json:"delegation_status,omitempty"`
-	CandidatePin     string            `json:"candidate_pin,omitempty"`
-	StaleReason      string            `json:"stale_reason,omitempty"`
-	RollbackPath     string            `json:"rollback_path,omitempty"`
-	Summary          string            `json:"summary"`
+	NodeID             string            `json:"node_id"`
+	Status             string            `json:"status"`
+	Origin             string            `json:"origin"`
+	Creator            string            `json:"creator,omitempty"`
+	PolicyRev          uint32            `json:"policy_rev,omitempty"`
+	Hypothesis         string            `json:"hypothesis,omitempty"`
+	Comparator         string            `json:"comparator,omitempty"`
+	PrimaryMetric      string            `json:"primary_metric,omitempty"`
+	EdgeChecks         []EdgeCheckDetail `json:"edge_checks,omitempty"`
+	StandingAuth       string            `json:"standing_auth"`
+	AdvisorHistory     []JournalEvent    `json:"advisor_history,omitempty"`
+	DelegationStatus   string            `json:"delegation_status,omitempty"`
+	Revision           uint64            `json:"revision,omitempty"`
+	Source             string            `json:"source,omitempty"`
+	Wake               string            `json:"wake,omitempty"`
+	Decision           string            `json:"decision,omitempty"`
+	OperationID        string            `json:"operation,omitempty"`
+	Result             string            `json:"result,omitempty"`
+	EvidenceStatus     string            `json:"evidence_status,omitempty"`
+	RollbackStatus     string            `json:"rollback_status,omitempty"`
+	RollbackConnection string            `json:"rollback_connection,omitempty"`
+	CandidatePin       string            `json:"candidate_pin,omitempty"`
+	StaleReason        string            `json:"stale_reason,omitempty"`
+	RollbackPath       string            `json:"rollback_path,omitempty"`
+	Summary            string            `json:"summary"`
 }
 
 // EdgeCheckDetail explains the exact readiness check outcome for each parent edge.

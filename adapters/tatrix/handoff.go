@@ -19,6 +19,13 @@ const (
 	defaultRolloutPrimaryMetric = "trimmed_mean_cost_usd"
 	defaultInitialPct           = 10
 	defaultRolloutActor         = "ada-tatrix"
+
+	// DefaultNectereCooldownSec is the default 24-hour cooldown between Nectere rollout transitions.
+	DefaultNectereCooldownSec = 86400
+	// DefaultNectereBakeHours is the default 24-hour bake duration before Nectere graduation.
+	DefaultNectereBakeHours = 24
+	// DefaultNectereMinSoakSec is the default 24-hour minimum soak gate before applying non-hard-guardrail actions.
+	DefaultNectereMinSoakSec = 86400
 )
 
 var (
@@ -32,9 +39,36 @@ var (
 	// ErrLaunchIdentityConflict is returned fail-closed when a repeated LaunchRequest
 	// conflicts with the immutable campaign/node/digests/pin/rollback identity already stored.
 	ErrLaunchIdentityConflict = errors.New("tatrix-adapter: launch request conflicts with stored immutable experiment identity")
+	// ErrLaunchRequiresMutation is returned when LaunchRequest.ReconcileOnly is true
+	// and completing the launch would require creating or mutating remote state/traffic.
+	ErrLaunchRequiresMutation = errors.New("tatrix-adapter: launch requires mutation while reconcile-only")
 )
 
 var defaultRampSteps = []int{10, 25, 50, 75, 100}
+
+// DefaultNectereRampSteps is the standard 4-step Nectere autonomous rollout ramp (10 -> 25 -> 50 -> 100%).
+var DefaultNectereRampSteps = []int{10, 25, 50, 100}
+
+// ApplyNectereDefaults populates Nectere autonomous 24h cadence defaults
+// (10->25->50->100% ramp, 86400s cooldown, 24h bake, 86400s min soak) on any
+// unset fields of req without altering existing Ada07 callers that omit it.
+func ApplyNectereDefaults(req *LaunchRequest) {
+	if req == nil {
+		return
+	}
+	if len(req.RampSteps) == 0 {
+		req.RampSteps = slices.Clone(DefaultNectereRampSteps)
+	}
+	if req.CooldownSec <= 0 {
+		req.CooldownSec = DefaultNectereCooldownSec
+	}
+	if req.BakeHours <= 0 {
+		req.BakeHours = DefaultNectereBakeHours
+	}
+	if req.MinSoakSec <= 0 {
+		req.MinSoakSec = DefaultNectereMinSoakSec
+	}
+}
 
 // LaunchRequest specifies one production-eligible Tatrix candidate handoff to Nectere.
 type LaunchRequest struct {
@@ -53,6 +87,7 @@ type LaunchRequest struct {
 	RollbackRef       string
 	Creator           string
 	PolicyRev         string
+	AllowedSourceKind string `json:"allowed_source_kind,omitempty"`
 	ControlDefaultOff bool
 	SmokeTested       bool
 	RampSteps         []int
@@ -63,6 +98,8 @@ type LaunchRequest struct {
 	BakeMinTrials     int
 	MinTrialsPerArm   int
 	CooldownSec       int64
+	MinSoakSec        int64 `json:"min_soak_sec,omitempty"`
+	ReconcileOnly     bool  `json:"-"`
 }
 
 // LaunchResult reports the outcome of an idempotent LaunchExperiment call.
@@ -72,11 +109,19 @@ type LaunchResult struct {
 	Reconciled bool                 `json:"reconciled"`
 }
 
+// ReconcileOptions configures optional soak-gate enforcement during rollout reconciliation.
+type ReconcileOptions struct {
+	TriggerEval bool
+	MinSoakSec  int64
+}
+
 // ReconcileResult reports the observed Nectere rollout status and any local Tatrix rollback effects.
 type ReconcileResult struct {
 	Record              ManagedRolloutRecord `json:"record"`
 	Evaluated           bool                 `json:"evaluated"`
 	Observational       bool                 `json:"observational,omitempty"`
+	SoakDeferred        bool                 `json:"soak_deferred,omitempty"`
+	SoakRemainingSec    int64                `json:"soak_remaining_sec,omitempty"`
 	TriggeredRollback   bool                 `json:"triggered_rollback"`
 	InvalidatedChildren []string             `json:"invalidated_children,omitempty"`
 	TatrixReport        *coretatrix.Report   `json:"tatrix_report,omitempty"`
@@ -100,24 +145,26 @@ type SupersedeResult struct {
 
 // RolloutCoordinatorConfig configures RolloutCoordinator.
 type RolloutCoordinatorConfig struct {
-	Client     *Client
-	StateDir   string
-	Ledger     *RolloutLedgerStore
-	RollbackFn func(ctx context.Context, dir, targetPinOrNodeID, reason string, opts ...coretatrix.RunOptions) (coretatrix.Report, error)
-	Now        func() time.Time
+	Client      *Client
+	StateDir    string
+	Ledger      *RolloutLedgerStore
+	Exclusivity ControllerExclusivity
+	RollbackFn  func(ctx context.Context, dir, targetPinOrNodeID, reason string, opts ...coretatrix.RunOptions) (coretatrix.Report, error)
+	Now         func() time.Time
 }
 
 // RolloutCoordinator owns the idempotent Ada Tatrix -> Nectere experiment handoff,
 // staged-at-0% stored-config verification before activation, 5-stage separate
-// receipt tracking, and coordinated rollback / supersession with selective Tatrix
-// child invalidation.
+// receipt tracking, explicit existing-study ownership handoff, and coordinated
+// rollback / supersession with selective Tatrix child invalidation.
 type RolloutCoordinator struct {
-	mu         sync.Mutex
-	client     *Client
-	stateDir   string
-	ledger     *RolloutLedgerStore
-	rollbackFn func(ctx context.Context, dir, targetPinOrNodeID, reason string, opts ...coretatrix.RunOptions) (coretatrix.Report, error)
-	nowFn      func() time.Time
+	mu          sync.Mutex
+	client      *Client
+	stateDir    string
+	ledger      *RolloutLedgerStore
+	exclusivity ControllerExclusivity
+	rollbackFn  func(ctx context.Context, dir, targetPinOrNodeID, reason string, opts ...coretatrix.RunOptions) (coretatrix.Report, error)
+	nowFn       func() time.Time
 }
 
 // NewRolloutCoordinator constructs a RolloutCoordinator backed by loopback HTTP and durable ledger.
@@ -146,11 +193,12 @@ func NewRolloutCoordinator(cfg RolloutCoordinatorConfig) (*RolloutCoordinator, e
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	return &RolloutCoordinator{
-		client:     cfg.Client,
-		stateDir:   stateDir,
-		ledger:     ledger,
-		rollbackFn: rollbackFn,
-		nowFn:      nowFn,
+		client:      cfg.Client,
+		stateDir:    stateDir,
+		ledger:      ledger,
+		exclusivity: cfg.Exclusivity,
+		rollbackFn:  rollbackFn,
+		nowFn:       nowFn,
 	}, nil
 }
 
@@ -185,27 +233,35 @@ func (r *RolloutCoordinator) LaunchExperiment(ctx context.Context, req LaunchReq
 	if expID == "" {
 		expID = ExperimentKey(req.Campaign, req.NodeID, req.HypothesisVersion, req.CandidateDigest, req.BaselineDigest)
 	}
+	if IsQuarantinedExperiment(expID) {
+		return LaunchResult{}, fmt.Errorf("%w: %s is quarantined", ErrHandoffIneligible, expID)
+	}
 	layer := firstNonEmpty(req.Layer, defaultRolloutLayer)
 	layerMode := firstNonEmpty(req.LayerMode, defaultRolloutLayerMode)
 	primaryMetric := firstNonEmpty(req.PrimaryMetric, defaultRolloutPrimaryMetric)
+	allowedSourceKind, err := normalizeAllowedSourceKind(req.AllowedSourceKind)
+	if err != nil {
+		return LaunchResult{}, err
+	}
 	rampSteps := effectiveRampSteps(req.RampSteps)
 
 	baseExpect := StoredConfigExpectation{
-		ExperimentID:    expID,
-		FlagKey:         strings.TrimSpace(req.FlagKey),
-		Layer:           layer,
-		LayerMode:       layerMode,
-		PrimaryMetric:   primaryMetric,
-		Creator:         strings.TrimSpace(req.Creator),
-		PolicyRev:       strings.TrimSpace(req.PolicyRev),
-		RampSteps:       rampSteps,
-		MaxTrials:       req.MaxTrials,
-		MaxCostUSD:      req.MaxCostUSD,
-		MaxDurationSec:  req.MaxDurationSec,
-		BakeHours:       req.BakeHours,
-		BakeMinTrials:   req.BakeMinTrials,
-		MinTrialsPerArm: req.MinTrialsPerArm,
-		CooldownSec:     req.CooldownSec,
+		ExperimentID:      expID,
+		FlagKey:           strings.TrimSpace(req.FlagKey),
+		Layer:             layer,
+		LayerMode:         layerMode,
+		PrimaryMetric:     primaryMetric,
+		Creator:           strings.TrimSpace(req.Creator),
+		PolicyRev:         strings.TrimSpace(req.PolicyRev),
+		AllowedSourceKind: allowedSourceKind,
+		RampSteps:         rampSteps,
+		MaxTrials:         req.MaxTrials,
+		MaxCostUSD:        req.MaxCostUSD,
+		MaxDurationSec:    req.MaxDurationSec,
+		BakeHours:         req.BakeHours,
+		BakeMinTrials:     req.BakeMinTrials,
+		MinTrialsPerArm:   req.MinTrialsPerArm,
+		CooldownSec:       req.CooldownSec,
 	}
 
 	var (
@@ -218,7 +274,15 @@ func (r *RolloutCoordinator) LaunchExperiment(ctx context.Context, req LaunchReq
 	if err != nil {
 		return LaunchResult{}, err
 	}
-	alreadyRegisteredLocal := hasLocal && localRec.Receipts[StageRegistration].Status == "confirmed"
+	if hasLocal && localRec.IsAdoptedByHandoff() {
+		return LaunchResult{}, fmt.Errorf("%w: %s is managed via explicit ownership handoff; cannot re-launch", ErrLaunchIdentityConflict, expID)
+	}
+	if _, hasPendingHandoff, err := r.ledger.GetPendingHandoff(expID); err != nil {
+		return LaunchResult{}, err
+	} else if hasPendingHandoff {
+		return LaunchResult{}, fmt.Errorf("%w: %s has an open pending handoff", ErrHandoffPendingActionsUnreconciled, expID)
+	}
+	alreadyRegisteredLocal := hasLocal && localRec.IsLaunchedByTatrix()
 	if alreadyRegisteredLocal {
 		// Reject any conflicting immutable identity fields BEFORE touching Nectere or the ledger.
 		if err := VerifyLaunchIdentityMatchesRecord(req, expID, layer, layerMode, primaryMetric, localRec); err != nil {
@@ -248,6 +312,17 @@ func (r *RolloutCoordinator) LaunchExperiment(ctx context.Context, req LaunchReq
 			return LaunchResult{}, err
 		}
 		if existing.Experiment.State == StateRolledBack || existing.Experiment.State == StateKilled {
+			if req.ReconcileOnly {
+				rec := r.mergeStatusIntoRecordLocked(req, expID, layer, layerMode, primaryMetric, rampSteps, existing, true)
+				if err := r.ledger.CommitLaunch(rec); err != nil {
+					return LaunchResult{}, err
+				}
+				return LaunchResult{
+					Record:     rec,
+					Created:    false,
+					Reconciled: true,
+				}, nil
+			}
 			_ = r.ledger.ClearPendingLaunch(expID)
 			return LaunchResult{}, fmt.Errorf("%w: %s is %s", ErrExperimentTerminated, expID, existing.Experiment.State)
 		}
@@ -286,6 +361,9 @@ func (r *RolloutCoordinator) LaunchExperiment(ctx context.Context, req LaunchReq
 				Reconciled: true,
 			}, nil
 		}
+		if req.ReconcileOnly {
+			return LaunchResult{}, ErrLaunchRequiresMutation
+		}
 
 		// Only resume activation for our own open pending launch interrupted at paused/draft 0%,
 		// paused 10% (mid-activation), or running 0%.
@@ -295,6 +373,9 @@ func (r *RolloutCoordinator) LaunchExperiment(ctx context.Context, req LaunchReq
 	} else {
 		if !IsNotFound(getErr) {
 			return LaunchResult{}, fmt.Errorf("tatrix-adapter: pre-launch reconciliation GET %s failed: %w", expID, getErr)
+		}
+		if req.ReconcileOnly {
+			return LaunchResult{}, ErrLaunchRequiresMutation
 		}
 		if alreadyRegisteredLocal {
 			return LaunchResult{}, fmt.Errorf("%w: locally registered experiment %s no longer exists on Nectere", ErrConfigVerificationFailed, expID)
@@ -318,6 +399,15 @@ func (r *RolloutCoordinator) LaunchExperiment(ctx context.Context, req LaunchReq
 				RollbackRef:       strings.TrimSpace(req.RollbackRef),
 				Creator:           strings.TrimSpace(req.Creator),
 				PolicyRev:         strings.TrimSpace(req.PolicyRev),
+				AllowedSourceKind: allowedSourceKind,
+				RampSteps:         slices.Clone(rampSteps),
+				MaxTrials:         req.MaxTrials,
+				MaxCostUSD:        req.MaxCostUSD,
+				MaxDurationSec:    req.MaxDurationSec,
+				BakeHours:         req.BakeHours,
+				BakeMinTrials:     req.BakeMinTrials,
+				MinTrialsPerArm:   req.MinTrialsPerArm,
+				CooldownSec:       req.CooldownSec,
 				CreatedAt:         r.nowFn(),
 			}); err != nil {
 				return LaunchResult{}, err
@@ -346,7 +436,7 @@ func (r *RolloutCoordinator) LaunchExperiment(ctx context.Context, req LaunchReq
 			ManagedBy:         ManagedByTatrix,
 			Creator:           strings.TrimSpace(req.Creator),
 			PolicyRev:         strings.TrimSpace(req.PolicyRev),
-			AllowedSourceKind: SourceKindProduct,
+			AllowedSourceKind: allowedSourceKind,
 			Config:            cfg,
 			MaxTrials:         req.MaxTrials,
 			MaxCostUSD:        req.MaxCostUSD,
@@ -453,11 +543,24 @@ func (r *RolloutCoordinator) emergencyHaltLocked(ctx context.Context, expID, rea
 
 // ReconcileExperiment validates ownership and stored configuration FIRST, then
 // optionally triggers scoped transactional evaluation (only for ledger-owned
-// active experiments that pass full config verification), updates independent
-// stage receipts for traffic_ramp / bake_graduation / inconclusive expiry, and
-// triggers selective Tatrix rollback invalidation if Nectere rolled back or
+// active experiments that pass full config, exclusivity, grant, and epoch verification),
+// updates independent stage receipts for traffic_ramp / bake_graduation / inconclusive
+// expiry, and triggers selective Tatrix rollback invalidation if Nectere rolled back or
 // killed the experiment.
 func (r *RolloutCoordinator) ReconcileExperiment(ctx context.Context, experimentID string, triggerEval bool) (ReconcileResult, error) {
+	return r.ReconcileExperimentWithOptions(ctx, experimentID, ReconcileOptions{
+		TriggerEval: triggerEval,
+		MinSoakSec:  0,
+	})
+}
+
+// ReconcileExperimentWithOptions performs ReconcileExperiment with optional soak-gate
+// enforcement: when TriggerEval is true and effectiveMinSoak > 0, non-hard-guardrail
+// actions (including soft guardrails, ramp_up, start_bake, graduate) are deferred
+// until the 24h soak elapses, while hard guardrail breaches (kill/roll_back with
+// at least one non-soft_ breach) apply immediately. Already rolled-back or killed
+// experiments reconcile local rollback immediately regardless of soak.
+func (r *RolloutCoordinator) ReconcileExperimentWithOptions(ctx context.Context, experimentID string, opts ReconcileOptions) (ReconcileResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -472,9 +575,9 @@ func (r *RolloutCoordinator) ReconcileExperiment(ctx context.Context, experiment
 	if err != nil {
 		return ReconcileResult{}, err
 	}
-	owned := exists && rec.Receipts[StageRegistration].Status == "confirmed"
+	owned := exists && rec.IsOwnedByTatrix()
 	// Never apply scoped evaluation to an experiment not owned by this Tatrix rollout ledger.
-	if triggerEval && !owned {
+	if opts.TriggerEval && !owned {
 		return ReconcileResult{}, fmt.Errorf("%w: %s", ErrExperimentUnowned, expID)
 	}
 
@@ -492,23 +595,26 @@ func (r *RolloutCoordinator) ReconcileExperiment(ctx context.Context, experiment
 	}
 
 	now := r.nowFn()
-	// For foreign/unowned Tatrix experiments (triggerEval=false), return a strictly
-	// observational snapshot with ZERO ledger writes and ZERO rollback side effects.
+	// For foreign/unowned Tatrix experiments (TriggerEval=false), return a strictly
+	// observational snapshot with ZERO ledger writes, ZERO rollback side effects,
+	// and ZERO fabricated registration receipts.
 	if !owned {
 		obs := ManagedRolloutRecord{
-			ExperimentID:   expID,
-			FlagKey:        preStatus.Experiment.FlagKey,
-			Layer:          preStatus.Experiment.Layer,
-			LayerMode:      preStatus.Experiment.LayerMode,
-			PrimaryMetric:  preStatus.Experiment.PrimaryMetric,
-			Creator:        preStatus.Policy.Creator,
-			PolicyRev:      preStatus.Policy.PolicyRev,
-			RampSteps:      slices.Clone(preStatus.Experiment.Config.RampSteps),
-			MaxTrials:      preStatus.Policy.MaxTrials,
-			MaxCostUSD:     preStatus.Policy.MaxCostUSD,
-			MaxDurationSec: preStatus.Policy.MaxDurationSec,
-			Receipts:       map[string]StageConfirmation{},
-			UpdatedAt:      now,
+			ExperimentID:      expID,
+			FlagKey:           preStatus.Experiment.FlagKey,
+			Layer:             preStatus.Experiment.Layer,
+			LayerMode:         preStatus.Experiment.LayerMode,
+			PrimaryMetric:     preStatus.Experiment.PrimaryMetric,
+			OwnershipMode:     OwnershipModeObserveOnly,
+			Creator:           preStatus.Policy.Creator,
+			PolicyRev:         preStatus.Policy.PolicyRev,
+			AllowedSourceKind: preStatus.Policy.AllowedSourceKind,
+			RampSteps:         slices.Clone(preStatus.Experiment.Config.RampSteps),
+			MaxTrials:         preStatus.Policy.MaxTrials,
+			MaxCostUSD:        preStatus.Policy.MaxCostUSD,
+			MaxDurationSec:    preStatus.Policy.MaxDurationSec,
+			Receipts:          map[string]StageConfirmation{},
+			UpdatedAt:         now,
 		}
 		r.applyLiveStatusToRecord(&obs, preStatus, now)
 		return ReconcileResult{
@@ -521,21 +627,42 @@ func (r *RolloutCoordinator) ReconcileExperiment(ctx context.Context, experiment
 		out    ReconcileResult
 		status = preStatus
 	)
-	if triggerEval && (preStatus.Experiment.State == StateRunning || preStatus.Experiment.State == StateBaking) {
-		if _, err := r.client.EvaluateExperiments(ctx, EvaluateRequest{
-			ExperimentID: expID,
-			Actor:        defaultRolloutActor,
-			Apply:        true,
-		}); err != nil {
-			return ReconcileResult{}, fmt.Errorf("tatrix-adapter: scoped evaluate %s: %w", expID, err)
+	if opts.TriggerEval {
+		allowApply, authErr := r.authorizeManagedWriteLocked(ctx, rec, preStatus, true)
+		if authErr != nil {
+			return ReconcileResult{}, authErr
 		}
-		out.Evaluated = true
-		status, err = r.client.GetExperiment(ctx, expID)
-		if err != nil {
-			return ReconcileResult{}, err
-		}
-		if err := VerifyStoredConfig(status, want); err != nil {
-			return ReconcileResult{}, err
+		if allowApply && (preStatus.Experiment.State == StateRunning || preStatus.Experiment.State == StateBaking) {
+			effectiveMinSoak := rec.MinSoakSec
+			if opts.MinSoakSec > 0 {
+				effectiveMinSoak = opts.MinSoakSec
+			}
+			applyAllowed := true
+			if effectiveMinSoak > 0 {
+				elapsedSec := soakElapsedSec(preStatus.Experiment, now)
+				if elapsedSec < effectiveMinSoak && !hasHardGuardrailBreach(preStatus.Evaluation) {
+					applyAllowed = false
+					out.SoakDeferred = true
+					out.SoakRemainingSec = effectiveMinSoak - elapsedSec
+				}
+			}
+			if applyAllowed {
+				if _, err := r.client.EvaluateExperiments(ctx, EvaluateRequest{
+					ExperimentID: expID,
+					Actor:        defaultRolloutActor,
+					Apply:        true,
+				}); err != nil {
+					return ReconcileResult{}, fmt.Errorf("tatrix-adapter: scoped evaluate %s: %w", expID, err)
+				}
+				out.Evaluated = true
+				status, err = r.client.GetExperiment(ctx, expID)
+				if err != nil {
+					return ReconcileResult{}, err
+				}
+				if err := VerifyStoredConfig(status, want); err != nil {
+					return ReconcileResult{}, err
+				}
+			}
 		}
 	}
 
@@ -582,6 +709,15 @@ func (r *RolloutCoordinator) ReconcileExperiment(ctx context.Context, experiment
 // ReconcileAllActive reconciles every non-terminal managed experiment tracked in
 // the local rollout ledger in deterministic ExperimentID order.
 func (r *RolloutCoordinator) ReconcileAllActive(ctx context.Context, triggerEval bool) ([]ReconcileResult, error) {
+	return r.ReconcileAllActiveWithOptions(ctx, ReconcileOptions{
+		TriggerEval: triggerEval,
+		MinSoakSec:  0,
+	})
+}
+
+// ReconcileAllActiveWithOptions reconciles every non-terminal managed experiment
+// tracked in the local rollout ledger in deterministic ExperimentID order using opts.
+func (r *RolloutCoordinator) ReconcileAllActiveWithOptions(ctx context.Context, opts ReconcileOptions) ([]ReconcileResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -591,6 +727,9 @@ func (r *RolloutCoordinator) ReconcileAllActive(ctx context.Context, triggerEval
 	}
 	ids := make([]string, 0, len(ledger.Records))
 	for id, rec := range ledger.Records {
+		if !rec.IsOwnedByTatrix() {
+			continue
+		}
 		if rec.CurrentState == StateRolledBack || rec.CurrentState == StateKilled {
 			continue
 		}
@@ -602,13 +741,54 @@ func (r *RolloutCoordinator) ReconcileAllActive(ctx context.Context, triggerEval
 	slices.Sort(ids)
 	results := make([]ReconcileResult, 0, len(ids))
 	for _, id := range ids {
-		res, err := r.ReconcileExperiment(ctx, id, triggerEval)
+		res, err := r.ReconcileExperimentWithOptions(ctx, id, opts)
 		if err != nil {
 			return results, err
 		}
 		results = append(results, res)
 	}
 	return results, nil
+}
+
+func soakElapsedSec(exp *ExperimentSpec, now time.Time) int64 {
+	if exp == nil {
+		return 0
+	}
+	var anchorNs int64
+	if exp.State == StateBaking && exp.BakeStartedAtNs > 0 {
+		anchorNs = exp.BakeStartedAtNs
+	}
+	if anchorNs <= 0 && exp.LastTransitionAtNs > 0 {
+		anchorNs = exp.LastTransitionAtNs
+	}
+	if anchorNs <= 0 {
+		anchorNs = exp.CreatedAtNs
+	}
+	if anchorNs <= 0 {
+		return 0
+	}
+	elapsed := (now.UTC().UnixNano() - anchorNs) / int64(time.Second)
+	if elapsed < 0 {
+		return 0
+	}
+	return elapsed
+}
+
+func hasHardGuardrailBreach(ev *ExperimentEvaluation) bool {
+	if ev == nil {
+		return false
+	}
+	act := strings.ToLower(strings.TrimSpace(ev.Action))
+	if act != "kill" && act != "roll_back" {
+		return false
+	}
+	for _, b := range ev.GuardrailBreaches {
+		trimmed := strings.ToLower(strings.TrimSpace(b))
+		if trimmed != "" && !strings.HasPrefix(trimmed, "soft_") {
+			return true
+		}
+	}
+	return false
 }
 
 // ConfirmCodeFold records the independent code_fold receipt after a Tatrix-managed
@@ -632,7 +812,7 @@ func (r *RolloutCoordinator) ConfirmCodeFold(ctx context.Context, experimentID, 
 	if err != nil {
 		return ManagedRolloutRecord{}, err
 	}
-	if !ok {
+	if !ok || !rec.IsOwnedByTatrix() {
 		return ManagedRolloutRecord{}, fmt.Errorf("%w: %s", ErrExperimentUnowned, expID)
 	}
 	if grad := rec.Receipts[StageBakeGraduation]; grad.Status != "confirmed" {
@@ -644,6 +824,11 @@ func (r *RolloutCoordinator) ConfirmCodeFold(ctx context.Context, experimentID, 
 	}
 	if err := VerifyStoredConfig(status, expectationFromRecord(rec)); err != nil {
 		return ManagedRolloutRecord{}, err
+	}
+	if allow, authErr := r.authorizeManagedWriteLocked(ctx, rec, status, false); authErr != nil {
+		return ManagedRolloutRecord{}, authErr
+	} else if !allow {
+		return ManagedRolloutRecord{}, fmt.Errorf("%w: %s is not eligible for code_fold in state %q", ErrHandoffIneligible, expID, status.Experiment.State)
 	}
 
 	epResp, err := r.client.BumpRuntimeEpoch(ctx, EpochBumpRequest{
@@ -657,7 +842,7 @@ func (r *RolloutCoordinator) ConfirmCodeFold(ctx context.Context, experimentID, 
 		return ManagedRolloutRecord{}, fmt.Errorf("tatrix-adapter: bump runtime epoch for code_fold %s: %w", expID, err)
 	}
 
-	if err := r.upsertStageReceiptOnNectere(ctx, status, StageCodeFold, actor); err != nil {
+	if err := r.upsertStageReceiptOnNectere(ctx, status, rec.PreserveManualGraduationGate, StageCodeFold, actor); err != nil {
 		return ManagedRolloutRecord{}, err
 	}
 
@@ -700,7 +885,7 @@ func (r *RolloutCoordinator) ConfirmFlagCleanup(ctx context.Context, experimentI
 	if err != nil {
 		return ManagedRolloutRecord{}, err
 	}
-	if !ok {
+	if !ok || !rec.IsOwnedByTatrix() {
 		return ManagedRolloutRecord{}, fmt.Errorf("%w: %s", ErrExperimentUnowned, expID)
 	}
 	if fold := rec.Receipts[StageCodeFold]; fold.Status != "confirmed" {
@@ -713,7 +898,12 @@ func (r *RolloutCoordinator) ConfirmFlagCleanup(ctx context.Context, experimentI
 	if err := VerifyStoredConfig(status, expectationFromRecord(rec)); err != nil {
 		return ManagedRolloutRecord{}, err
 	}
-	if err := r.upsertStageReceiptOnNectere(ctx, status, StageFlagCleanup, actor); err != nil {
+	if allow, authErr := r.authorizeManagedWriteLocked(ctx, rec, status, false); authErr != nil {
+		return ManagedRolloutRecord{}, authErr
+	} else if !allow {
+		return ManagedRolloutRecord{}, fmt.Errorf("%w: %s is not eligible for flag_cleanup in state %q", ErrHandoffIneligible, expID, status.Experiment.State)
+	}
+	if err := r.upsertStageReceiptOnNectere(ctx, status, rec.PreserveManualGraduationGate, StageFlagCleanup, actor); err != nil {
 		return ManagedRolloutRecord{}, err
 	}
 
@@ -914,10 +1104,10 @@ func collectStaleChildren(rep coretatrix.Report, rolledNodeID string) []string {
 	return out
 }
 
-func (r *RolloutCoordinator) upsertStageReceiptOnNectere(ctx context.Context, status ExperimentStatusResponse, stage, actor string) error {
+func (r *RolloutCoordinator) upsertStageReceiptOnNectere(ctx context.Context, status ExperimentStatusResponse, preserveManualGate bool, stage, actor string) error {
 	exp := status.Experiment
 	pol := status.Policy
-	reqApproval := false
+	reqApproval := preserveManualGate
 	cfgCopy := exp.Config
 	cfgCopy.RequireApprovalForGraduate = &reqApproval
 	bStart, bEnd := exp.BucketStart, exp.BucketEnd
@@ -960,36 +1150,41 @@ func (r *RolloutCoordinator) mergeStatusIntoRecordLocked(
 	now := r.nowFn()
 	existing, ok, _ := r.ledger.Get(expID)
 	var rec ManagedRolloutRecord
-	if ok && existing.Receipts[StageRegistration].Status == "confirmed" {
+	if ok && existing.IsLaunchedByTatrix() {
 		// Preserve all immutable identity fields & historical receipts from the confirmed record.
 		rec = cloneRolloutRecord(existing)
 		rec.UpdatedAt = now
 	} else {
 		rec = ManagedRolloutRecord{
-			ExperimentID:      expID,
-			Campaign:          strings.TrimSpace(req.Campaign),
-			NodeID:            strings.TrimSpace(req.NodeID),
-			FlagKey:           strings.TrimSpace(req.FlagKey),
-			Layer:             layer,
-			LayerMode:         layerMode,
-			PrimaryMetric:     primaryMetric,
-			HypothesisVersion: max(req.HypothesisVersion, 1),
-			CandidateDigest:   strings.TrimSpace(req.CandidateDigest),
-			BaselineDigest:    strings.TrimSpace(req.BaselineDigest),
-			CandidatePin:      strings.TrimSpace(req.CandidatePin),
-			RollbackRef:       strings.TrimSpace(req.RollbackRef),
-			Creator:           strings.TrimSpace(req.Creator),
-			PolicyRev:         strings.TrimSpace(req.PolicyRev),
-			RampSteps:         slices.Clone(rampSteps),
-			MaxTrials:         req.MaxTrials,
-			MaxCostUSD:        req.MaxCostUSD,
-			MaxDurationSec:    req.MaxDurationSec,
-			BakeHours:         req.BakeHours,
-			BakeMinTrials:     req.BakeMinTrials,
-			MinTrialsPerArm:   req.MinTrialsPerArm,
-			CooldownSec:       req.CooldownSec,
-			Receipts:          map[string]StageConfirmation{},
-			UpdatedAt:         now,
+			ExperimentID:       expID,
+			Campaign:           strings.TrimSpace(req.Campaign),
+			NodeID:             strings.TrimSpace(req.NodeID),
+			FlagKey:            strings.TrimSpace(req.FlagKey),
+			Layer:              layer,
+			LayerMode:          layerMode,
+			PrimaryMetric:      primaryMetric,
+			OwnershipMode:      OwnershipModeManagedTatrix,
+			AcquisitionMode:    AcquisitionModeLaunch,
+			PinnedConfigDigest: ConfigDigest(*status.Experiment),
+			HypothesisVersion:  max(req.HypothesisVersion, 1),
+			CandidateDigest:    strings.TrimSpace(req.CandidateDigest),
+			BaselineDigest:     strings.TrimSpace(req.BaselineDigest),
+			CandidatePin:       strings.TrimSpace(req.CandidatePin),
+			RollbackRef:        strings.TrimSpace(req.RollbackRef),
+			Creator:            strings.TrimSpace(req.Creator),
+			PolicyRev:          strings.TrimSpace(req.PolicyRev),
+			AllowedSourceKind:  firstNonEmpty(strings.ToLower(strings.TrimSpace(req.AllowedSourceKind)), SourceKindProduct),
+			RampSteps:          slices.Clone(rampSteps),
+			MaxTrials:          req.MaxTrials,
+			MaxCostUSD:         req.MaxCostUSD,
+			MaxDurationSec:     req.MaxDurationSec,
+			BakeHours:          req.BakeHours,
+			BakeMinTrials:      req.BakeMinTrials,
+			MinTrialsPerArm:    req.MinTrialsPerArm,
+			CooldownSec:        req.CooldownSec,
+			MinSoakSec:         req.MinSoakSec,
+			Receipts:           map[string]StageConfirmation{},
+			UpdatedAt:          now,
 		}
 		if ok {
 			maps.Copy(rec.Receipts, existing.Receipts)
@@ -997,6 +1192,15 @@ func (r *RolloutCoordinator) mergeStatusIntoRecordLocked(
 				rec.CandidatePin = existing.CandidatePin
 			}
 		}
+	}
+	if rec.OwnershipMode == "" {
+		rec.OwnershipMode = OwnershipModeManagedTatrix
+	}
+	if rec.AcquisitionMode == "" {
+		rec.AcquisitionMode = AcquisitionModeLaunch
+	}
+	if rec.PinnedConfigDigest == "" && status.Experiment != nil {
+		rec.PinnedConfigDigest = ConfigDigest(*status.Experiment)
 	}
 	if rec.Receipts == nil {
 		rec.Receipts = map[string]StageConfirmation{}
@@ -1049,17 +1253,8 @@ func (r *RolloutCoordinator) applyLiveStatusToRecord(rec *ManagedRolloutRecord, 
 		}
 	}
 
-	if _, ok := rec.Receipts[StageRegistration]; !ok {
-		rec.Receipts[StageRegistration] = StageConfirmation{
-			Stage:        StageRegistration,
-			Status:       "confirmed",
-			Actor:        pol.Creator,
-			Reference:    pol.PolicyRev,
-			TreatmentPct: defaultInitialPct,
-			RuntimeEpoch: exp.RuntimeEpoch,
-			ConfirmedAt:  now,
-		}
-	}
+	// Never fabricate StageRegistration here: launched records persist registration
+	// explicitly on CommitLaunch, while adopted existing studies carry StageOwnershipHandoff.
 
 	observedPcts := appendUniqueSortedPcts(rec.Receipts[StageTrafficRamp].ObservedPcts, exp.TreatmentPct)
 	for _, tr := range status.Transitions {
@@ -1101,11 +1296,15 @@ func (r *RolloutCoordinator) applyLiveStatusToRecord(rec *ManagedRolloutRecord, 
 		case StateGraduated:
 			if exp.TreatmentPct >= 100 {
 				rec.OutcomeClassification = OutcomeWin
+				var ref string
+				if pol != nil {
+					ref = pol.PolicyRev
+				}
 				rec.Receipts[StageBakeGraduation] = StageConfirmation{
 					Stage:        StageBakeGraduation,
 					Status:       "confirmed",
 					Actor:        defaultRolloutActor,
-					Reference:    pol.PolicyRev,
+					Reference:    ref,
 					Notes:        "graduated at 100% with zero open telemetry gaps",
 					TreatmentPct: exp.TreatmentPct,
 					RuntimeEpoch: rec.RuntimeEpoch,

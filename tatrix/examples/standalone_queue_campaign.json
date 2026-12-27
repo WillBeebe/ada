@@ -1,0 +1,122 @@
+{
+  "campaign": "standalone-queue-policy-v1",
+  "description": "Synthetic non-Ada, non-Nectere offline campaign comparing two local queue-ordering policies against FIFO with independent holdout and disjoint branch rollback.",
+  "policy": {
+    "origin": "user",
+    "creator": "t03-standalone-example",
+    "policy_rev": 1,
+    "allow_offline": true,
+    "allow_canary": false,
+    "allow_production": false,
+    "allow_rollback": true,
+    "data_permitted": true,
+    "rollback_required": true,
+    "shared_spend_ceiling_millicents": 500,
+    "shared_concurrency_ceiling": 2,
+    "max_open_nodes": 16,
+    "max_depth": 4,
+    "max_total_budget_slots": 16,
+    "quarantined_treatments": {
+      "livecpullmgate": "live-cpu-llm-gate",
+      "exp3pverifiertiering": "exp-3p-verifier-tiering",
+      "exp3ppaceenvelope": "exp-3p-pace-envelope",
+      "expgeminicallbalance": "exp-gemini-call-balance"
+    }
+  },
+  "nodes": [
+    {
+      "id": "queue-policy.freeze",
+      "title": "Freeze synthetic queue workload and FIFO baseline",
+      "kind": "experiment",
+      "wave": "protocol",
+      "target": "offline",
+      "hypothesis": "Deterministic replay of the pinned synthetic queue workload produces zero mismatches under FIFO control.",
+      "comparator": "Second deterministic replay of FIFO control",
+      "primary_metric": "mismatches",
+      "exposure_window": "Synthetic dev split (12 deterministic jobs)",
+      "stopping_rule": "Require zero replay mismatches and pinned workload digest; emit interface_ok only on exact match.",
+      "expected_cost_millicents": 1,
+      "rollback_path": "discard-draft",
+      "overlap_group": "",
+      "treatment_key": ""
+    },
+    {
+      "id": "queue-slack-first",
+      "title": "Least-slack-first queue ordering",
+      "kind": "experiment",
+      "wave": "reference",
+      "target": "offline",
+      "after": ["queue-policy.freeze"],
+      "edge_modes": {
+        "queue-policy.freeze": "interface_only"
+      },
+      "hypothesis": "Least-slack-first ordering reduces deadline_miss_rate_bps versus FIFO on the synthetic dev workload.",
+      "comparator": "FIFO baseline on identical synthetic dev workload",
+      "primary_metric": "deadline_miss_rate_bps",
+      "exposure_window": "Synthetic dev split (12 deterministic jobs)",
+      "stopping_rule": "Require lower deadline_miss_rate_bps than FIFO and zero dropped jobs; retire on harm.",
+      "expected_cost_millicents": 1,
+      "rollback_path": "restore-fifo-control",
+      "overlap_group": "queue-ordering-slack",
+      "treatment_key": "least_slack_first"
+    },
+    {
+      "id": "queue-slack-first.confirm",
+      "title": "Confirm: Least-slack-first on sealed holdout",
+      "kind": "replication",
+      "wave": "reference",
+      "target": "offline",
+      "after": ["queue-slack-first"],
+      "required_win_tier": 1,
+      "holdout_confirmation": true,
+      "hypothesis": "Least-slack-first replicates lower deadline_miss_rate_bps on the disjoint synthetic holdout split.",
+      "comparator": "FIFO baseline on identical synthetic holdout split",
+      "primary_metric": "deadline_miss_rate_bps",
+      "exposure_window": "Sealed synthetic holdout split (12 disjoint deterministic jobs)",
+      "stopping_rule": "Replicate unchanged on sealed holdout split; emit win_tier=2 and holdout_verified=true only on pass.",
+      "expected_cost_millicents": 1,
+      "rollback_path": "restore-fifo-control",
+      "overlap_group": "queue-ordering-slack",
+      "treatment_key": "least_slack_first"
+    },
+    {
+      "id": "queue-batch-hedge",
+      "title": "Longest-job-first negative-control branch",
+      "kind": "experiment",
+      "wave": "reference",
+      "target": "offline",
+      "after": ["queue-policy.freeze"],
+      "edge_modes": {
+        "queue-policy.freeze": "interface_only"
+      },
+      "hypothesis": "Disjoint branch exercising failure/rollback while queue-slack-first remains intact.",
+      "comparator": "FIFO baseline on identical synthetic dev workload",
+      "primary_metric": "deadline_miss_rate_bps",
+      "exposure_window": "Synthetic dev split (12 deterministic jobs)",
+      "stopping_rule": "Retire or roll back on elevated deadline_miss_rate_bps without disturbing disjoint overlap_group queue-ordering-slack.",
+      "expected_cost_millicents": 1,
+      "rollback_path": "restore-fifo-control",
+      "overlap_group": "queue-ordering-batch",
+      "treatment_key": "longest_job_first_bad_branch"
+    },
+    {
+      "id": "queue-batch-hedge.confirm",
+      "title": "Confirm: Longest-job-first on sealed holdout",
+      "kind": "replication",
+      "wave": "reference",
+      "target": "offline",
+      "after": ["queue-batch-hedge"],
+      "required_win_tier": 1,
+      "holdout_confirmation": true,
+      "hypothesis": "Dependent holdout node that must stay blocked or become stale if queue-batch-hedge retires or rolls back.",
+      "comparator": "FIFO baseline on identical synthetic holdout split",
+      "primary_metric": "deadline_miss_rate_bps",
+      "exposure_window": "Sealed synthetic holdout split (12 disjoint deterministic jobs)",
+      "stopping_rule": "Never execute if parent retired; mark stale on parent rollback.",
+      "expected_cost_millicents": 1,
+      "rollback_path": "restore-fifo-control",
+      "overlap_group": "queue-ordering-batch",
+      "treatment_key": "longest_job_first_bad_branch"
+    }
+  ]
+}
