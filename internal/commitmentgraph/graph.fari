@@ -1,0 +1,196 @@
+fari 5
+export application commitmentgraph
+
+profile name "ada_commitment_graph" max_loop_steps 256 max_alloc_bytes 65536 max_call_depth 8
+
+export record PortDecl
+  name: Utf8<1, 64>
+  from_node: Utf8<1, 64> json "from"
+  schema: Utf8<1, 64>
+end
+
+export record SlotDecl
+  name: Utf8<1, 64>
+  capability: Utf8<1, 64>
+  purpose: Utf8<1, 64>
+  schema: Utf8<1, 64>
+  ceiling: Int64
+end
+
+export record NodeDecl
+  id: Utf8<1, 64>
+  kind: Utf8<1, 16>
+  output: Utf8<1, 64>
+  reducer: Utf8<0, 64>
+  policy: Utf8<0, 64>
+  inputs: Seq<PortDecl, 0, 16>
+  slots: Seq<SlotDecl, 0, 16>
+end
+
+export record GraphDecl
+  schema: Utf8<1, 64>
+  nodes: Seq<NodeDecl, 1, 64>
+end
+
+pure fn input_node(id: Utf8<1, 64>, output: Utf8<1, 64>) -> NodeDecl
+  NodeDecl {
+    id: id,
+    kind: "input",
+    output: output,
+    reducer: "",
+    policy: "",
+    inputs: [],
+    slots: []
+  }
+end
+
+pure fn view_node(
+  id: Utf8<1, 64>,
+  output: Utf8<1, 64>,
+  reducer: Utf8<1, 64>,
+  policy: Utf8<64, 64>,
+  inputs: Seq<PortDecl, 1, 16>
+) -> NodeDecl
+  NodeDecl {
+    id: id,
+    kind: "view",
+    output: output,
+    reducer: reducer,
+    policy: policy,
+    inputs: inputs,
+    slots: []
+  }
+end
+
+pure fn decision_node(
+  id: Utf8<1, 64>,
+  output: Utf8<1, 64>,
+  reducer: Utf8<1, 64>,
+  policy: Utf8<64, 64>,
+  inputs: Seq<PortDecl, 1, 16>,
+  slots: Seq<SlotDecl, 0, 16>
+) -> NodeDecl
+  NodeDecl {
+    id: id,
+    kind: "decision",
+    output: output,
+    reducer: reducer,
+    policy: policy,
+    inputs: inputs,
+    slots: slots
+  }
+end
+
+pure fn followup_slots(slot_ceiling: Int64, include_slots: Bool) -> Seq<SlotDecl, 0, 16>
+  if include_slots then
+    [
+      SlotDecl {
+        name: "followup",
+        capability: "followup",
+        purpose: "followup",
+        schema: "followup_request_v1",
+        ceiling: slot_ceiling
+      }
+    ]
+  else
+    []
+  end
+end
+
+export pure fn commitment_graph(
+  due_pin: Utf8<64, 64>,
+  projection_pin: Utf8<64, 64>,
+  decision_pin: Utf8<64, 64>,
+  slot_ceiling: Int64,
+  include_slots: Bool
+) -> GraphDecl
+  GraphDecl {
+    schema: "mater.graph/v1",
+    nodes: [
+      input_node("commitment", "commitment_v1"),
+      input_node("observation", "due_observation_v1"),
+      input_node("budget", "budget_state_v1"),
+      input_node("permission", "operator_permission_v1"),
+      view_node(
+        "due_view",
+        "due_view_v1",
+        "evaluate_due_view",
+        due_pin,
+        [
+          PortDecl { name: "commitment", from_node: "commitment", schema: "commitment_v1" },
+          PortDecl { name: "observation", from_node: "observation", schema: "due_observation_v1" }
+        ]
+      ),
+      view_node(
+        "commitment_projection",
+        "commitment_projection_v1",
+        "derive_projection",
+        projection_pin,
+        [
+          PortDecl { name: "budget", from_node: "budget", schema: "budget_state_v1" },
+          PortDecl { name: "due", from_node: "due_view", schema: "due_view_v1" },
+          PortDecl { name: "permission", from_node: "permission", schema: "operator_permission_v1" }
+        ]
+      ),
+      decision_node(
+        "commitment_decision",
+        "commitment_decision_v1",
+        "decide_commitment",
+        decision_pin,
+        [
+          PortDecl { name: "projection", from_node: "commitment_projection", schema: "commitment_projection_v1" }
+        ],
+        followup_slots(slot_ceiling, include_slots)
+      )
+    ]
+  }
+end
+
+export pure fn commitment_graph_reordered(
+  due_pin: Utf8<64, 64>,
+  projection_pin: Utf8<64, 64>,
+  decision_pin: Utf8<64, 64>,
+  slot_ceiling: Int64,
+  include_slots: Bool
+) -> GraphDecl
+  GraphDecl {
+    schema: "mater.graph/v1",
+    nodes: [
+      decision_node(
+        "commitment_decision",
+        "commitment_decision_v1",
+        "decide_commitment",
+        decision_pin,
+        [
+          PortDecl { name: "projection", from_node: "commitment_projection", schema: "commitment_projection_v1" }
+        ],
+        followup_slots(slot_ceiling, include_slots)
+      ),
+      view_node(
+        "commitment_projection",
+        "commitment_projection_v1",
+        "derive_projection",
+        projection_pin,
+        [
+          PortDecl { name: "permission", from_node: "permission", schema: "operator_permission_v1" },
+          PortDecl { name: "due", from_node: "due_view", schema: "due_view_v1" },
+          PortDecl { name: "budget", from_node: "budget", schema: "budget_state_v1" }
+        ]
+      ),
+      view_node(
+        "due_view",
+        "due_view_v1",
+        "evaluate_due_view",
+        due_pin,
+        [
+          PortDecl { name: "observation", from_node: "observation", schema: "due_observation_v1" },
+          PortDecl { name: "commitment", from_node: "commitment", schema: "commitment_v1" }
+        ]
+      ),
+      input_node("permission", "operator_permission_v1"),
+      input_node("budget", "budget_state_v1"),
+      input_node("observation", "due_observation_v1"),
+      input_node("commitment", "commitment_v1")
+    ]
+  }
+end

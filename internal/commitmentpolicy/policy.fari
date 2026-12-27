@@ -1,0 +1,378 @@
+fari 5
+export application commitmentpolicy
+
+profile name "ada_commitment_policy" max_loop_steps 256 max_alloc_bytes 8192 max_call_depth 8
+
+export record DueViewInput
+  commitment_status: Utf8<1, 32>
+  due_at: Int64
+  observed_at: Int64
+  snoozed_until: Int64
+  already_satisfied: Bool
+  observation_state: Utf8<1, 32>
+end
+
+export record DueViewOutput
+  valid: Bool
+  state: Utf8<1, 32>
+  reason: Utf8<1, 64>
+  is_due: Bool
+end
+
+export record ProjectionInput
+  due_state: Utf8<1, 32>
+  estimated_cost: Int64
+  commitment_purpose: Utf8<1, 64>
+  budget_available: Int64
+  budget_ceiling: Int64
+  permission_allowed: Bool
+  permission_revoked: Bool
+  permission_purpose: Utf8<1, 64>
+end
+
+export record ProjectionOutput
+  valid: Bool
+  affordable: Bool
+  within_ceiling: Bool
+  permitted: Bool
+  revoked: Bool
+  disposition: Utf8<1, 16>
+  reason: Utf8<1, 64>
+end
+
+export record DecisionInput
+  disposition: Utf8<1, 16>
+  reason: Utf8<1, 64>
+  estimated_cost: Int64
+  slot_ceiling: Int64
+  include_slots: Bool
+end
+
+export record DecisionOutput
+  outcome: Utf8<1, 16>
+  disposition: Utf8<1, 16>
+  reason: Utf8<1, 64>
+  emit_slot: Bool
+  slot_cost: Int64
+end
+
+export record DispatchGateInput
+  quarantined: Bool
+  shadow_only: Bool
+  has_followup_right: Bool
+  has_dispatch_right: Bool
+  gate_final: Bool
+  raw_retained: Bool
+  purpose_matches: Bool
+  slot_planned: Bool
+  cost_positive: Bool
+  cost_within_ceiling: Bool
+end
+
+export record DispatchGateOutput
+  allowed: Bool
+  reason: Utf8<1, 64>
+end
+
+export pure fn evaluate_due_view(in: DueViewInput) -> DueViewOutput
+  if in.due_at < 0i64 || in.observed_at < 0i64 || in.snoozed_until < 0i64 then
+    DueViewOutput { valid: false, state: "invalid", reason: "invalid_timestamp", is_due: false }
+  else
+    if in.commitment_status == "cancelled" then
+      DueViewOutput { valid: true, state: "cancelled", reason: "commitment_cancelled", is_due: false }
+    else
+      if in.commitment_status == "resolved" || in.already_satisfied || in.observation_state == "satisfied" then
+        DueViewOutput { valid: true, state: "satisfied", reason: "commitment_satisfied", is_due: false }
+      else
+        if in.commitment_status != "pending" then
+          DueViewOutput { valid: false, state: "invalid", reason: "invalid_commitment_status", is_due: false }
+        else
+          if in.observation_state == "unknown" then
+            DueViewOutput { valid: false, state: "unknown", reason: "observation_unknown", is_due: false }
+          else
+            if in.observation_state == "open" || in.observation_state == "due" || in.observation_state == "not_due" || in.observation_state == "snoozed" then
+              if in.snoozed_until > in.observed_at then
+                DueViewOutput { valid: true, state: "snoozed", reason: "commitment_snoozed", is_due: false }
+              else
+                if in.observation_state == "not_due" || in.observed_at < in.due_at then
+                  DueViewOutput { valid: true, state: "upcoming", reason: "not_yet_due", is_due: false }
+                else
+                  DueViewOutput { valid: true, state: "due", reason: "commitment_due", is_due: true }
+                end
+              end
+            else
+              DueViewOutput { valid: false, state: "invalid", reason: "invalid_observation_state", is_due: false }
+            end
+          end
+        end
+      end
+    end
+  end
+end
+
+export pure fn derive_projection(in: ProjectionInput) -> ProjectionOutput
+  if in.budget_available < 0i64 || in.budget_ceiling < 0i64 then
+    ProjectionOutput {
+      valid: false,
+      affordable: false,
+      within_ceiling: false,
+      permitted: false,
+      revoked: in.permission_revoked,
+      disposition: "refuse",
+      reason: "invalid_budget"
+    }
+  else
+    let purpose_ok: Bool = in.permission_purpose == in.commitment_purpose
+    let permitted: Bool = in.permission_allowed && !in.permission_revoked && purpose_ok
+    let cost_ok: Bool = in.estimated_cost > 0i64
+    let within_ceiling: Bool = cost_ok && in.estimated_cost <= in.budget_ceiling
+    let affordable: Bool = cost_ok && in.estimated_cost <= in.budget_available
+    if in.permission_revoked then
+      ProjectionOutput {
+        valid: true,
+        affordable: affordable,
+        within_ceiling: within_ceiling,
+        permitted: false,
+        revoked: true,
+        disposition: "refuse",
+        reason: "permission_revoked"
+      }
+    else
+      if !permitted then
+        if in.permission_allowed && !purpose_ok then
+          ProjectionOutput {
+            valid: true,
+            affordable: affordable,
+            within_ceiling: within_ceiling,
+            permitted: false,
+            revoked: false,
+            disposition: "refuse",
+            reason: "permission_purpose_mismatch"
+          }
+        else
+          ProjectionOutput {
+            valid: true,
+            affordable: affordable,
+            within_ceiling: within_ceiling,
+            permitted: false,
+            revoked: false,
+            disposition: "refuse",
+            reason: "permission_denied"
+          }
+        end
+      else
+        if in.due_state == "cancelled" then
+          ProjectionOutput {
+            valid: true,
+            affordable: affordable,
+            within_ceiling: within_ceiling,
+            permitted: true,
+            revoked: false,
+            disposition: "refuse",
+            reason: "commitment_cancelled"
+          }
+        else
+          if in.due_state == "satisfied" then
+            ProjectionOutput {
+              valid: true,
+              affordable: affordable,
+              within_ceiling: within_ceiling,
+              permitted: true,
+              revoked: false,
+              disposition: "refuse",
+              reason: "commitment_satisfied"
+            }
+          else
+            if in.due_state == "snoozed" then
+              ProjectionOutput {
+                valid: true,
+                affordable: affordable,
+                within_ceiling: within_ceiling,
+                permitted: true,
+                revoked: false,
+                disposition: "defer",
+                reason: "commitment_snoozed"
+              }
+            else
+              if in.due_state == "upcoming" then
+                ProjectionOutput {
+                  valid: true,
+                  affordable: affordable,
+                  within_ceiling: within_ceiling,
+                  permitted: true,
+                  revoked: false,
+                  disposition: "defer",
+                  reason: "not_yet_due"
+                }
+              else
+                if in.due_state == "due" then
+                  if !cost_ok then
+                    ProjectionOutput {
+                      valid: true,
+                      affordable: false,
+                      within_ceiling: false,
+                      permitted: true,
+                      revoked: false,
+                      disposition: "refuse",
+                      reason: "invalid_cost"
+                    }
+                  else
+                    if !within_ceiling then
+                      ProjectionOutput {
+                        valid: true,
+                        affordable: affordable,
+                        within_ceiling: false,
+                        permitted: true,
+                        revoked: false,
+                        disposition: "refuse",
+                        reason: "budget_ceiling_exceeded"
+                      }
+                    else
+                      if !affordable then
+                        ProjectionOutput {
+                          valid: true,
+                          affordable: false,
+                          within_ceiling: true,
+                          permitted: true,
+                          revoked: false,
+                          disposition: "defer",
+                          reason: "budget_insufficient"
+                        }
+                      else
+                        ProjectionOutput {
+                          valid: true,
+                          affordable: true,
+                          within_ceiling: true,
+                          permitted: true,
+                          revoked: false,
+                          disposition: "followup",
+                          reason: "followup_due"
+                        }
+                      end
+                    end
+                  end
+                else
+                  ProjectionOutput {
+                    valid: false,
+                    affordable: affordable,
+                    within_ceiling: within_ceiling,
+                    permitted: true,
+                    revoked: false,
+                    disposition: "refuse",
+                    reason: "invalid_due_state"
+                  }
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+end
+
+export pure fn decide_commitment(in: DecisionInput) -> DecisionOutput
+  if in.disposition == "refuse" then
+    DecisionOutput {
+      outcome: "deny",
+      disposition: "refuse",
+      reason: in.reason,
+      emit_slot: false,
+      slot_cost: 0i64
+    }
+  else
+    if in.disposition == "defer" then
+      DecisionOutput {
+        outcome: "value",
+        disposition: "defer",
+        reason: in.reason,
+        emit_slot: false,
+        slot_cost: 0i64
+      }
+    else
+      if in.disposition == "followup" then
+        if in.estimated_cost <= 0i64 then
+          DecisionOutput {
+            outcome: "deny",
+            disposition: "refuse",
+            reason: "invalid_cost",
+            emit_slot: false,
+            slot_cost: 0i64
+          }
+        else
+          if in.include_slots then
+            if in.slot_ceiling <= 0i64 || in.estimated_cost > in.slot_ceiling then
+              DecisionOutput {
+                outcome: "deny",
+                disposition: "refuse",
+                reason: "budget_ceiling_exceeded",
+                emit_slot: false,
+                slot_cost: 0i64
+              }
+            else
+              DecisionOutput {
+                outcome: "value",
+                disposition: "followup",
+                reason: in.reason,
+                emit_slot: true,
+                slot_cost: in.estimated_cost
+              }
+            end
+          else
+            DecisionOutput {
+              outcome: "value",
+              disposition: "followup",
+              reason: in.reason,
+              emit_slot: false,
+              slot_cost: 0i64
+            }
+          end
+        end
+      else
+        DecisionOutput {
+          outcome: "abstain",
+          disposition: "abstain",
+          reason: "invalid_disposition",
+          emit_slot: false,
+          slot_cost: 0i64
+        }
+      end
+    end
+  end
+end
+
+export pure fn check_dispatch_gate(in: DispatchGateInput) -> DispatchGateOutput
+  if in.shadow_only then
+    DispatchGateOutput { allowed: false, reason: "shadow_only" }
+  else
+    if in.quarantined then
+      DispatchGateOutput { allowed: false, reason: "store_quarantined" }
+    else
+      if !in.has_followup_right then
+        DispatchGateOutput { allowed: false, reason: "followup_right_revoked" }
+      else
+        if !in.has_dispatch_right then
+          DispatchGateOutput { allowed: false, reason: "dispatch_right_revoked" }
+        else
+          if !in.gate_final || !in.raw_retained then
+            DispatchGateOutput { allowed: false, reason: "window_incomplete" }
+          else
+            if !in.purpose_matches then
+              DispatchGateOutput { allowed: false, reason: "purpose_mismatch" }
+            else
+              if !in.slot_planned then
+                DispatchGateOutput { allowed: false, reason: "slot_not_planned" }
+              else
+                if !in.cost_positive || !in.cost_within_ceiling then
+                  DispatchGateOutput { allowed: false, reason: "cost_exceeds_ceiling" }
+                else
+                  DispatchGateOutput { allowed: true, reason: "dispatch_allowed" }
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+end

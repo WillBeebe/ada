@@ -14,6 +14,7 @@ import (
 	"github.com/WillBeebe/mater"
 	"github.com/WillBeebe/mater/durable"
 	"github.com/WillBeebe/mater/effect"
+	"github.com/WillBeebe/mater/obligation"
 )
 
 // Sentinel errors for durable Ada Obligation store operations.
@@ -27,6 +28,7 @@ var (
 	ErrInvalidSlotState      = errors.New("ada: invalid outbox slot state transition")
 	ErrNoPendingBridge       = errors.New("ada: no pending checkpoint bridge intent")
 	ErrDurabilityQuarantined = errors.New("ada: durable store quarantined pending reconciliation")
+	ErrReceiptConflict       = obligation.ErrReceiptConflict
 )
 
 // DurabilityQuarantine records an ambiguous post-rename durability failure
@@ -70,58 +72,87 @@ type IntakeRecord struct {
 	ReceiptID string               `json:"receiptId"`
 }
 
+// ExecutionAssignment records the immutable graph/profile assignment and
+// disposition persisted atomically alongside a DecisionRecord.
+type ExecutionAssignment struct {
+	PlanDigest           string `json:"planDigest,omitempty"`
+	ProfileDigest        string `json:"profileDigest,omitempty"`
+	Engine               string `json:"engine,omitempty"`
+	Disposition          string `json:"disposition,omitempty"`
+	Reason               string `json:"reason,omitempty"`
+	TriggerBindingDigest string `json:"triggerBindingDigest,omitempty"`
+	ProjectionDigest     string `json:"projectionDigest,omitempty"`
+	RequestSource        string `json:"requestSource,omitempty"`
+	FollowUp             bool   `json:"followUp,omitempty"`
+}
+
+// ReceiptConflictRecord captures a quarantined contradictory terminal receipt
+// observed after an OutboxSlot was already terminally settled.
+type ReceiptConflictRecord struct {
+	Status     SlotStatus `json:"status"`
+	ReceiptRef string     `json:"receiptRef"`
+	ActualCost int64      `json:"actualCost"`
+}
+
 // DecisionRecord is one committed decision step persisted atomically with its outbox slots.
 type DecisionRecord struct {
-	DecisionID   string            `json:"decisionId"`
-	Key          mater.DecisionKey `json:"key"`
-	ModelVersion string            `json:"modelVersion"`
-	CursorAfter  int               `json:"cursorAfter"`
-	Revision     uint64            `json:"revision"`
-	OperationIDs []string          `json:"operationIds"`
+	DecisionID   string               `json:"decisionId"`
+	Key          mater.DecisionKey    `json:"key"`
+	ModelVersion string               `json:"modelVersion"`
+	CursorAfter  int                  `json:"cursorAfter"`
+	Revision     uint64               `json:"revision"`
+	OperationIDs []string             `json:"operationIds"`
+	Assignment   *ExecutionAssignment `json:"assignment,omitempty"`
 }
 
 // OutboxSlot is one stable-ID planned or executed effect slot persisted in DurableStore.
 type OutboxSlot struct {
-	OperationID     string             `json:"operationId"`
-	DecisionID      string             `json:"decisionId"`
-	SlotName        string             `json:"slotName"`
-	ActionKind      string             `json:"actionKind"`
-	Payload         string             `json:"payload"`
-	Destination     string             `json:"destination"`
-	Purpose         string             `json:"purpose"`
-	InputDigest     string             `json:"inputDigest"`
-	PurposeProof    mater.PurposeProof `json:"purposeProof"`
-	ModelVersion    string             `json:"modelVersion"`
-	Status          SlotStatus         `json:"status"`
-	Attempts        int                `json:"attempts"`
-	MaxCost         int64              `json:"maxCost"`
-	ActualCost      int64              `json:"actualCost"`
-	ReceiptRef      string             `json:"receiptRef,omitempty"`
-	LastDisposition effect.Disposition `json:"lastDisposition,omitempty"`
+	OperationID      string                  `json:"operationId"`
+	DecisionID       string                  `json:"decisionId"`
+	SlotName         string                  `json:"slotName"`
+	ActionKind       string                  `json:"actionKind"`
+	Payload          string                  `json:"payload"`
+	Destination      string                  `json:"destination"`
+	Purpose          string                  `json:"purpose"`
+	InputDigest      string                  `json:"inputDigest"`
+	PurposeProof     mater.PurposeProof      `json:"purposeProof"`
+	ModelVersion     string                  `json:"modelVersion"`
+	Status           SlotStatus              `json:"status"`
+	Attempts         int                     `json:"attempts"`
+	MaxCost          int64                   `json:"maxCost"`
+	ActualCost       int64                   `json:"actualCost"`
+	ReceiptRef       string                  `json:"receiptRef,omitempty"`
+	LastDisposition  effect.Disposition      `json:"lastDisposition,omitempty"`
+	HoldReleased     bool                    `json:"holdReleased,omitempty"`
+	ReceiptConflicts []ReceiptConflictRecord `json:"receiptConflicts,omitempty"`
 }
 
 // DecisionProposal is the pure reducer output committed atomically by ObligationHost.
 type DecisionProposal struct {
-	ModelVersion   string       `json:"modelVersion"`
-	TaskGeneration uint64       `json:"taskGeneration"`
-	CursorAfter    int          `json:"cursorAfter"`
-	Slots          []OutboxSlot `json:"slots"`
+	ModelVersion    string               `json:"modelVersion"`
+	TaskGeneration  uint64               `json:"taskGeneration"`
+	CursorAfter     int                  `json:"cursorAfter"`
+	Slots           []OutboxSlot         `json:"slots"`
+	Assignment      *ExecutionAssignment `json:"assignment,omitempty"`
+	CommitmentState json.RawMessage      `json:"commitmentState,omitempty"`
 }
 
 type persistedObligationState struct {
-	Scope          mater.Scope                `json:"scope"`
-	OwnerEpoch     uint64                     `json:"ownerEpoch"`
-	Revision       uint64                     `json:"revision"`
-	TaskGeneration uint64                     `json:"taskGeneration"`
-	Cursor         int                        `json:"cursor"`
-	Budget         mater.BudgetLedgerSnapshot `json:"budget"`
-	Requests       map[string]IntakeRecord    `json:"requests"`
-	IntakeOrder    []string                   `json:"intakeOrder"`
-	Decisions      map[string]DecisionRecord  `json:"decisions"`
-	Outbox         map[string]OutboxSlot      `json:"outbox"`
-	OutboxOrder    []string                   `json:"outboxOrder"`
-	CheckpointHead string                     `json:"checkpointHead"`
-	PendingBridge  *mater.CheckpointExtension `json:"pendingBridge,omitempty"`
+	Scope            mater.Scope                `json:"scope"`
+	OwnerEpoch       uint64                     `json:"ownerEpoch"`
+	Revision         uint64                     `json:"revision"`
+	TaskGeneration   uint64                     `json:"taskGeneration"`
+	Cursor           int                        `json:"cursor"`
+	Budget           mater.BudgetLedgerSnapshot `json:"budget"`
+	Requests         map[string]IntakeRecord    `json:"requests"`
+	IntakeOrder      []string                   `json:"intakeOrder"`
+	Decisions        map[string]DecisionRecord  `json:"decisions"`
+	TriggerDecisions map[string]string          `json:"triggerDecisions,omitempty"`
+	Outbox           map[string]OutboxSlot      `json:"outbox"`
+	OutboxOrder      []string                   `json:"outboxOrder"`
+	CheckpointHead   string                     `json:"checkpointHead"`
+	PendingBridge    *mater.CheckpointExtension `json:"pendingBridge,omitempty"`
+	CommitmentState  json.RawMessage            `json:"commitmentState,omitempty"`
 }
 
 // DurableStore is a pure-Go, concurrency-safe durable store for Ada's Obligation
@@ -129,14 +160,16 @@ type persistedObligationState struct {
 // mater/durable.Replacer (temp-file write + fsync + close + rename + dir fsync)
 // with phase-aware rollback and post-rename durability quarantine.
 type DurableStore struct {
-	mu         sync.Mutex
-	dir        string
-	replacer   *durable.Replacer
-	active     bool
-	owner      mater.Owner
-	budget     *mater.BudgetLedger
-	state      persistedObligationState
-	quarantine DurabilityQuarantine
+	mu                sync.Mutex
+	dir               string
+	replacer          *durable.Replacer
+	active            bool
+	owner             mater.Owner
+	budget            *mater.BudgetLedger
+	state             persistedObligationState
+	quarantine        DurabilityQuarantine
+	inFlight          map[string]uint64
+	nextInFlightToken uint64
 }
 
 const obligationStateFile = "obligation_state.json"
@@ -226,6 +259,9 @@ func loadPersistedObligationState(dir string, scope mater.Scope, totalBudget int
 	if loaded.Decisions == nil {
 		loaded.Decisions = make(map[string]DecisionRecord)
 	}
+	if loaded.TriggerDecisions == nil {
+		loaded.TriggerDecisions = make(map[string]string)
+	}
 	if loaded.Outbox == nil {
 		loaded.Outbox = make(map[string]OutboxSlot)
 	}
@@ -239,6 +275,25 @@ func cloneCheckpointExt(ext *mater.CheckpointExtension) *mater.CheckpointExtensi
 	}
 	cp := *ext
 	return &cp
+}
+
+func cloneAssignment(a *ExecutionAssignment) *ExecutionAssignment {
+	if a == nil {
+		return nil
+	}
+	cp := *a
+	return &cp
+}
+
+func cloneDecisionRecord(r DecisionRecord) DecisionRecord {
+	r.OperationIDs = slices.Clone(r.OperationIDs)
+	r.Assignment = cloneAssignment(r.Assignment)
+	return r
+}
+
+func cloneOutboxSlot(s OutboxSlot) OutboxSlot {
+	s.ReceiptConflicts = slices.Clone(s.ReceiptConflicts)
+	return s
 }
 
 func (s *DurableStore) setReplacer(r *durable.Replacer) {
@@ -358,6 +413,13 @@ func (s *DurableStore) persistLocked(operation string, opIDs ...string) (durable
 	return outcome, fmt.Errorf("ada: persist %s: %w", operation, err)
 }
 
+// Scope returns the immutable mater.Scope bound to this DurableStore.
+func (s *DurableStore) Scope() mater.Scope {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state.Scope
+}
+
 // Budget exposes the synchronized mater.BudgetLedger for inspection.
 func (s *DurableStore) Budget() *mater.BudgetLedger { return s.budget }
 
@@ -393,6 +455,17 @@ func (s *DurableStore) SetTaskGeneration(gen uint64) error {
 // Intake checks RequestKey + RequestBinding using mater.CheckRequestReplay,
 // deduplicating identical replays and failing closed on conflicting bindings.
 func (s *DurableStore) Intake(key mater.RequestKey, binding mater.RequestBinding, spec IntakeSpec) (mater.RequestReplayVerdict, IntakeRecord, error) {
+	return s.IntakeBounded(key, binding, spec, 0)
+}
+
+// IntakeBounded performs Intake while atomically enforcing maxUnconsumed
+// (when maxUnconsumed > 0) for genuinely new requests under s.mu. Identical
+// replays and conflicting bindings are evaluated before the capacity check so
+// deduplication and conflict detection remain exact when the queue is full.
+func (s *DurableStore) IntakeBounded(key mater.RequestKey, binding mater.RequestBinding, spec IntakeSpec, maxUnconsumed int) (mater.RequestReplayVerdict, IntakeRecord, error) {
+	if maxUnconsumed < 0 {
+		return mater.ReplayConflict, IntakeRecord{}, errors.New("ada: maxUnconsumed cannot be negative")
+	}
 	if err := key.Validate(); err != nil {
 		return mater.ReplayConflict, IntakeRecord{}, err
 	}
@@ -424,6 +497,9 @@ func (s *DurableStore) Intake(key mater.RequestKey, binding mater.RequestBinding
 		return mater.ReplayIdentical, existingRec, nil
 	case mater.ReplayConflict:
 		return mater.ReplayConflict, IntakeRecord{}, ErrIntakeConflict
+	}
+	if maxUnconsumed > 0 && len(s.state.IntakeOrder)-s.state.Cursor >= maxUnconsumed {
+		return mater.ReplayConflict, IntakeRecord{}, ErrIntakeFull
 	}
 
 	if strings.TrimSpace(spec.InputDigest) == "" {
@@ -581,13 +657,19 @@ func (s *DurableStore) CommitDecisionAndSlots(guard mater.Guard, taskGen uint64,
 		opIDs = append(opIDs, opID)
 	}
 
+	if len(proposal.CommitmentState) > 0 && !json.Valid(proposal.CommitmentState) {
+		return mater.Result{}, errors.New("ada: invalid commitment state JSON")
+	}
+
 	// Snapshot prior state for clean rollback on persistence failure.
 	prevCursor := s.state.Cursor
 	prevRev := s.state.Revision
 	prevOutboxLen := len(s.state.OutboxOrder)
+	prevCommitmentState := slices.Clone(s.state.CommitmentState)
+	prevTrigDec, hadTrigDec := s.state.TriggerDecisions[guard.Trigger]
 
 	for _, slot := range prepared {
-		s.state.Outbox[slot.OperationID] = slot
+		s.state.Outbox[slot.OperationID] = cloneOutboxSlot(slot)
 		s.state.OutboxOrder = append(s.state.OutboxOrder, slot.OperationID)
 	}
 	rec := DecisionRecord{
@@ -597,8 +679,18 @@ func (s *DurableStore) CommitDecisionAndSlots(guard mater.Guard, taskGen uint64,
 		CursorAfter:  proposal.CursorAfter,
 		Revision:     s.state.Revision + 1,
 		OperationIDs: opIDs,
+		Assignment:   cloneAssignment(proposal.Assignment),
 	}
 	s.state.Decisions[decID] = rec
+	if guard.Trigger != "" && !hadTrigDec {
+		if s.state.TriggerDecisions == nil {
+			s.state.TriggerDecisions = make(map[string]string)
+		}
+		s.state.TriggerDecisions[guard.Trigger] = decID
+	}
+	if len(proposal.CommitmentState) > 0 {
+		s.state.CommitmentState = slices.Clone(proposal.CommitmentState)
+	}
 	if proposal.CursorAfter > s.state.Cursor {
 		s.state.Cursor = proposal.CursorAfter
 	}
@@ -607,12 +699,20 @@ func (s *DurableStore) CommitDecisionAndSlots(guard mater.Guard, taskGen uint64,
 	if outcome, err := s.persistLocked("CommitDecisionAndSlots", opIDs...); err != nil {
 		if outcome == durable.OutcomeNotReplaced {
 			delete(s.state.Decisions, decID)
+			if guard.Trigger != "" {
+				if hadTrigDec {
+					s.state.TriggerDecisions[guard.Trigger] = prevTrigDec
+				} else {
+					delete(s.state.TriggerDecisions, guard.Trigger)
+				}
+			}
 			for _, opID := range opIDs {
 				delete(s.state.Outbox, opID)
 			}
 			s.state.OutboxOrder = s.state.OutboxOrder[:prevOutboxLen]
 			s.state.Cursor = prevCursor
 			s.state.Revision = prevRev
+			s.state.CommitmentState = prevCommitmentState
 		}
 		return mater.Result{}, err
 	}
@@ -622,34 +722,93 @@ func (s *DurableStore) CommitDecisionAndSlots(guard mater.Guard, taskGen uint64,
 	}, nil
 }
 
+func (s *DurableStore) acquireInFlightLocked(opID string) (uint64, func()) {
+	if s.inFlight == nil {
+		s.inFlight = make(map[string]uint64)
+	}
+	s.nextInFlightToken++
+	if s.nextInFlightToken == 0 {
+		s.nextInFlightToken = 1
+	}
+	tok := s.nextInFlightToken
+	s.inFlight[opID] = tok
+	var once sync.Once
+	return tok, func() {
+		once.Do(func() {
+			s.mu.Lock()
+			if s.inFlight[opID] == tok {
+				delete(s.inFlight, opID)
+			}
+			s.mu.Unlock()
+		})
+	}
+}
+
+func (s *DurableStore) isSlotInFlight(opID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inFlight[opID] != 0
+}
+
 // MarkSlotSending checks the execution fence, reserves the slot ceiling in
 // BudgetLedger, transitions Status -> SlotSending, and persists durably BEFORE I/O.
 func (s *DurableStore) MarkSlotSending(opID string, expectedFence mater.Fence) (OutboxSlot, error) {
+	slot, _, _, _, err := s.markSlotSending(opID, expectedFence, false)
+	return slot, err
+}
+
+// markSlotSendingInFlight atomically transitions opID from SlotPlanned to
+// SlotSending, persists, and acquires a per-store, per-operation in-flight
+// exclusion token under s.mu. If opID is no longer SlotPlanned or is already in
+// flight, returns (currentSlot, false, 0, nil, nil) without mutating or failing.
+// On any persistence error (including post-rename DurabilityUnknown), no
+// in-flight token is acquired so recovery can proceed after reconciliation.
+func (s *DurableStore) markSlotSendingInFlight(opID string, expectedFence mater.Fence) (OutboxSlot, bool, uint64, func(), error) {
+	return s.markSlotSending(opID, expectedFence, true)
+}
+
+func (s *DurableStore) markSlotSending(opID string, expectedFence mater.Fence, acquireInFlight bool) (OutboxSlot, bool, uint64, func(), error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.checkNotQuarantinedLocked(); err != nil {
-		return OutboxSlot{}, err
+		return OutboxSlot{}, false, 0, nil, err
 	}
 	actualFence := mater.Fence{
 		OwnerEpoch:     s.state.OwnerEpoch,
 		Revision:       s.state.Revision,
 		TaskGeneration: s.state.TaskGeneration,
 	}
-	if err := mater.ValidateFence(actualFence, expectedFence); err != nil {
-		return OutboxSlot{}, err
+	if !acquireInFlight {
+		if err := mater.ValidateFence(actualFence, expectedFence); err != nil {
+			return OutboxSlot{}, false, 0, nil, err
+		}
 	}
 	slot, ok := s.state.Outbox[opID]
 	if !ok {
-		return OutboxSlot{}, ErrSlotNotFound
+		return OutboxSlot{}, false, 0, nil, ErrSlotNotFound
 	}
 	if slot.Status != SlotPlanned {
-		return OutboxSlot{}, fmt.Errorf("%w: slot %s is %s", ErrInvalidSlotState, opID, slot.Status)
+		if acquireInFlight {
+			return cloneOutboxSlot(slot), false, 0, nil, nil
+		}
+		return OutboxSlot{}, false, 0, nil, fmt.Errorf("%w: slot %s is %s", ErrInvalidSlotState, opID, slot.Status)
+	}
+	if s.inFlight[opID] != 0 {
+		if acquireInFlight {
+			return cloneOutboxSlot(slot), false, 0, nil, nil
+		}
+		return OutboxSlot{}, false, 0, nil, fmt.Errorf("%w: slot %s is in flight", ErrInvalidSlotState, opID)
+	}
+	if acquireInFlight {
+		if err := mater.ValidateFence(actualFence, expectedFence); err != nil {
+			return OutboxSlot{}, false, 0, nil, err
+		}
 	}
 	prevSnap := s.budget.Snapshot()
 	if err := s.budget.Reserve(opID, slot.MaxCost); err != nil {
-		return OutboxSlot{}, err
+		return OutboxSlot{}, false, 0, nil, err
 	}
-	prev := slot
+	prev := cloneOutboxSlot(slot)
 	slot.Status = SlotSending
 	slot.Attempts++
 	s.state.Outbox[opID] = slot
@@ -660,9 +819,13 @@ func (s *DurableStore) MarkSlotSending(opID string, expectedFence mater.Fence) (
 			s.state.Budget = prevSnap
 			s.state.Outbox[opID] = prev
 		}
-		return OutboxSlot{}, err
+		return OutboxSlot{}, false, 0, nil, err
 	}
-	return slot, nil
+	if acquireInFlight {
+		tok, rel := s.acquireInFlightLocked(opID)
+		return cloneOutboxSlot(slot), true, tok, rel, nil
+	}
+	return cloneOutboxSlot(slot), true, 0, nil, nil
 }
 
 // IncrementSendingAttempt records an authorized RetrySame attempt on an already
@@ -687,6 +850,9 @@ func (s *DurableStore) IncrementSendingAttempt(opID string, expectedFence mater.
 	}
 	if slot.Status != SlotSending {
 		return OutboxSlot{}, fmt.Errorf("%w: slot %s is %s", ErrInvalidSlotState, opID, slot.Status)
+	}
+	if s.inFlight[opID] != 0 {
+		return OutboxSlot{}, fmt.Errorf("%w: slot %s is in flight", ErrInvalidSlotState, opID)
 	}
 	prev := slot
 	slot.Attempts++
@@ -743,28 +909,64 @@ func (s *DurableStore) SettleSlot(opID string, status SlotStatus, actualCost int
 	return slot, nil
 }
 
-// HoldSlot marks an open SlotSending operation as SlotHeld. When releaseUnused
-// is true (only valid for ProvenAbsent with closed gate), it releases the held
-// reservation back to Available; otherwise it preserves the hold conservatively.
+func isOpenUnreleasedSlot(slot OutboxSlot) bool {
+	return slot.Status == SlotSending || (slot.Status == SlotHeld && !slot.HoldReleased)
+}
+
+// HoldSlot marks an open, unreleased SlotSending or SlotHeld operation as
+// SlotHeld. When releaseUnused is true (only valid for ProvenAbsent with closed
+// gate), it releases the held reservation back to Available; otherwise it
+// preserves the hold conservatively. Refuses planned, terminal
+// (SlotApplied/SlotRejected), or already-released slots with ErrInvalidSlotState.
 // Rolls back state and BudgetLedger ONLY on pre-rename persistence failure;
 // post-rename durability-unknown leaves visible state intact and quarantines opID.
 func (s *DurableStore) HoldSlot(opID string, releaseUnused bool, disp effect.Disposition) (OutboxSlot, error) {
+	slot, _, err := s.holdSlot(opID, false, 0, 0, releaseUnused, disp)
+	return slot, err
+}
+
+// HoldSlotIfAttempt atomically marks opID as SlotHeld under s.mu only if opID
+// is currently open and unreleased, not owned by another in-flight sender, and
+// slot.Attempts == expectedAttempt. Returns (currentSlot, false, nil) without
+// mutating or persisting when a concurrent transition or live sender makes the
+// open-state or attempt check stale.
+func (s *DurableStore) HoldSlotIfAttempt(opID string, expectedAttempt int, releaseUnused bool, disp effect.Disposition) (OutboxSlot, bool, error) {
+	return s.holdSlot(opID, true, expectedAttempt, 0, releaseUnused, disp)
+}
+
+func (s *DurableStore) holdSlot(opID string, checkAttempt bool, expectedAttempt int, ownerToken uint64, releaseUnused bool, disp effect.Disposition) (OutboxSlot, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.checkNotQuarantinedLocked(); err != nil {
-		return OutboxSlot{}, err
+		return OutboxSlot{}, false, err
 	}
 	slot, ok := s.state.Outbox[opID]
 	if !ok {
-		return OutboxSlot{}, ErrSlotNotFound
+		return OutboxSlot{}, false, ErrSlotNotFound
 	}
-	prevSlot := slot
+	if !isOpenUnreleasedSlot(slot) {
+		if checkAttempt {
+			return cloneOutboxSlot(slot), false, nil
+		}
+		return cloneOutboxSlot(slot), false, fmt.Errorf("%w: slot %s is %s (holdReleased=%v)", ErrInvalidSlotState, opID, slot.Status, slot.HoldReleased)
+	}
+	if active := s.inFlight[opID]; active != 0 && active != ownerToken {
+		if checkAttempt {
+			return cloneOutboxSlot(slot), false, nil
+		}
+		return cloneOutboxSlot(slot), false, fmt.Errorf("%w: slot %s is in flight", ErrInvalidSlotState, opID)
+	}
+	if checkAttempt && slot.Attempts != expectedAttempt {
+		return cloneOutboxSlot(slot), false, nil
+	}
+	prevSlot := cloneOutboxSlot(slot)
 	prevSnap := s.budget.Snapshot()
 	if releaseUnused {
 		if _, held := prevSnap.Holds[opID]; held {
 			if err := s.budget.Release(opID); err != nil {
-				return OutboxSlot{}, err
+				return OutboxSlot{}, false, err
 			}
+			slot.HoldReleased = true
 		}
 	}
 	slot.Status = SlotHeld
@@ -777,33 +979,62 @@ func (s *DurableStore) HoldSlot(opID string, releaseUnused bool, disp effect.Dis
 			_ = s.budget.Restore(prevSnap)
 			s.state.Budget = prevSnap
 		}
-		return OutboxSlot{}, err
+		return OutboxSlot{}, false, err
 	}
-	return slot, nil
+	return cloneOutboxSlot(slot), true, nil
 }
 
-// ObserveSlot records an effect.Observe reconciliation pass on a SlotSending
-// operation while preserving SlotSending and its budget hold intact.
+// ObserveSlot records an effect.Observe reconciliation pass on an open,
+// unreleased SlotSending or SlotHeld operation while preserving its budget hold
+// intact. Refuses planned, terminal, or already-released slots with ErrInvalidSlotState.
 func (s *DurableStore) ObserveSlot(opID string) (OutboxSlot, error) {
+	slot, _, err := s.observeSlot(opID, false, 0, 0)
+	return slot, err
+}
+
+// ObserveSlotIfAttempt atomically records effect.Observe under s.mu only if opID
+// is currently open and unreleased, not owned by another in-flight sender, and
+// slot.Attempts == expectedAttempt. Returns (currentSlot, false, nil) without
+// mutating or persisting when stale or in flight.
+func (s *DurableStore) ObserveSlotIfAttempt(opID string, expectedAttempt int) (OutboxSlot, bool, error) {
+	return s.observeSlot(opID, true, expectedAttempt, 0)
+}
+
+func (s *DurableStore) observeSlot(opID string, checkAttempt bool, expectedAttempt int, ownerToken uint64) (OutboxSlot, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.checkNotQuarantinedLocked(); err != nil {
-		return OutboxSlot{}, err
+		return OutboxSlot{}, false, err
 	}
 	slot, ok := s.state.Outbox[opID]
 	if !ok {
-		return OutboxSlot{}, ErrSlotNotFound
+		return OutboxSlot{}, false, ErrSlotNotFound
 	}
-	prevSlot := slot
+	if !isOpenUnreleasedSlot(slot) {
+		if checkAttempt {
+			return cloneOutboxSlot(slot), false, nil
+		}
+		return cloneOutboxSlot(slot), false, fmt.Errorf("%w: slot %s is %s (holdReleased=%v)", ErrInvalidSlotState, opID, slot.Status, slot.HoldReleased)
+	}
+	if active := s.inFlight[opID]; active != 0 && active != ownerToken {
+		if checkAttempt {
+			return cloneOutboxSlot(slot), false, nil
+		}
+		return cloneOutboxSlot(slot), false, fmt.Errorf("%w: slot %s is in flight", ErrInvalidSlotState, opID)
+	}
+	if checkAttempt && slot.Attempts != expectedAttempt {
+		return cloneOutboxSlot(slot), false, nil
+	}
+	prevSlot := cloneOutboxSlot(slot)
 	slot.LastDisposition = effect.Observe
 	s.state.Outbox[opID] = slot
 	if outcome, err := s.persistLocked("ObserveSlot", opID); err != nil {
 		if outcome == durable.OutcomeNotReplaced {
 			s.state.Outbox[opID] = prevSlot
 		}
-		return OutboxSlot{}, err
+		return OutboxSlot{}, false, err
 	}
-	return slot, nil
+	return cloneOutboxSlot(slot), true, nil
 }
 
 // StageCheckpointBridge persists a durable cross-store intent before bridging
@@ -868,6 +1099,159 @@ func (s *DurableStore) CheckpointHead() string {
 	return s.state.CheckpointHead
 }
 
+// ReenterSlotSending transitions an open SlotSending or conservatively held
+// SlotHeld operation (with an active unreleased budget reservation) back to
+// SlotSending for an authorized RetrySame without changing its OperationID or hold.
+func (s *DurableStore) ReenterSlotSending(opID string, expectedFence mater.Fence) (OutboxSlot, error) {
+	slot, _, _, _, err := s.reenterSlotSending(opID, expectedFence, false, 0, false)
+	return slot, err
+}
+
+// ReenterSlotSendingIfAttempt atomically re-enters SlotSending under s.mu only
+// if opID is open and unreleased, not currently in flight, and
+// slot.Attempts == expectedAttempt. Returns (currentSlot, false, nil) without
+// mutating or persisting when stale or in flight.
+func (s *DurableStore) ReenterSlotSendingIfAttempt(opID string, expectedFence mater.Fence, expectedAttempt int) (OutboxSlot, bool, error) {
+	slot, applied, _, _, err := s.reenterSlotSending(opID, expectedFence, true, expectedAttempt, false)
+	return slot, applied, err
+}
+
+// reenterSlotSendingInFlight performs ReenterSlotSendingIfAttempt and atomically
+// acquires a per-store, per-operation in-flight exclusion token under s.mu.
+func (s *DurableStore) reenterSlotSendingInFlight(opID string, expectedFence mater.Fence, expectedAttempt int) (OutboxSlot, bool, uint64, func(), error) {
+	return s.reenterSlotSending(opID, expectedFence, true, expectedAttempt, true)
+}
+
+func (s *DurableStore) reenterSlotSending(opID string, expectedFence mater.Fence, checkAttempt bool, expectedAttempt int, acquireInFlight bool) (OutboxSlot, bool, uint64, func(), error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkNotQuarantinedLocked(); err != nil {
+		return OutboxSlot{}, false, 0, nil, err
+	}
+	actualFence := mater.Fence{
+		OwnerEpoch:     s.state.OwnerEpoch,
+		Revision:       s.state.Revision,
+		TaskGeneration: s.state.TaskGeneration,
+	}
+	if !checkAttempt {
+		if err := mater.ValidateFence(actualFence, expectedFence); err != nil {
+			return OutboxSlot{}, false, 0, nil, err
+		}
+	}
+	slot, ok := s.state.Outbox[opID]
+	if !ok {
+		return OutboxSlot{}, false, 0, nil, ErrSlotNotFound
+	}
+	if !isOpenUnreleasedSlot(slot) {
+		if checkAttempt {
+			return cloneOutboxSlot(slot), false, 0, nil, nil
+		}
+		if slot.Status != SlotSending && slot.Status != SlotHeld {
+			return OutboxSlot{}, false, 0, nil, fmt.Errorf("%w: slot %s is %s", ErrInvalidSlotState, opID, slot.Status)
+		}
+		return OutboxSlot{}, false, 0, nil, fmt.Errorf("%w: slot %s hold already released", ErrInvalidSlotState, opID)
+	}
+	if s.inFlight[opID] != 0 {
+		if checkAttempt {
+			return cloneOutboxSlot(slot), false, 0, nil, nil
+		}
+		return OutboxSlot{}, false, 0, nil, fmt.Errorf("%w: slot %s is in flight", ErrInvalidSlotState, opID)
+	}
+	if checkAttempt && slot.Attempts != expectedAttempt {
+		return cloneOutboxSlot(slot), false, 0, nil, nil
+	}
+	if checkAttempt {
+		if err := mater.ValidateFence(actualFence, expectedFence); err != nil {
+			return OutboxSlot{}, false, 0, nil, err
+		}
+	}
+	snap := s.budget.Snapshot()
+	if _, held := snap.Holds[opID]; !held {
+		return OutboxSlot{}, false, 0, nil, fmt.Errorf("%w: slot %s has no active budget hold", ErrInvalidSlotState, opID)
+	}
+	prev := cloneOutboxSlot(slot)
+	slot.Status = SlotSending
+	slot.Attempts++
+	slot.LastDisposition = effect.RetrySame
+	s.state.Outbox[opID] = slot
+	if outcome, err := s.persistLocked("ReenterSlotSending", opID); err != nil {
+		if outcome == durable.OutcomeNotReplaced {
+			s.state.Outbox[opID] = prev
+		}
+		return OutboxSlot{}, false, 0, nil, err
+	}
+	if acquireInFlight {
+		tok, rel := s.acquireInFlightLocked(opID)
+		return cloneOutboxSlot(slot), true, tok, rel, nil
+	}
+	return cloneOutboxSlot(slot), true, 0, nil, nil
+}
+
+// ApplySlotReceipt atomically settles an open SlotSending or SlotHeld operation
+// from a verified terminal receipt, returning transitioned=false for identical
+// duplicate receipts and recording contradictory terminal receipts in
+// ReceiptConflicts while returning ErrReceiptConflict without altering the
+// terminal status or BudgetLedger.
+func (s *DurableStore) ApplySlotReceipt(opID string, status SlotStatus, actualCost int64, receiptRef string, disp effect.Disposition) (OutboxSlot, bool, error) {
+	if status != SlotApplied && status != SlotRejected {
+		return OutboxSlot{}, false, fmt.Errorf("%w: cannot settle to %s", ErrInvalidSlotState, status)
+	}
+	if actualCost < 0 {
+		return OutboxSlot{}, false, fmt.Errorf("%w: negative actual cost %d", obligation.ErrCostInvalid, actualCost)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkNotQuarantinedLocked(); err != nil {
+		return OutboxSlot{}, false, err
+	}
+	slot, ok := s.state.Outbox[opID]
+	if !ok {
+		return OutboxSlot{}, false, ErrSlotNotFound
+	}
+	if slot.Status == SlotApplied || slot.Status == SlotRejected {
+		if slot.Status == status && slot.ReceiptRef == receiptRef && slot.ActualCost == actualCost {
+			return cloneOutboxSlot(slot), false, nil
+		}
+		conflict := ReceiptConflictRecord{Status: status, ReceiptRef: receiptRef, ActualCost: actualCost}
+		prevSlot := cloneOutboxSlot(slot)
+		if !slices.Contains(slot.ReceiptConflicts, conflict) {
+			slot.ReceiptConflicts = append(slices.Clone(slot.ReceiptConflicts), conflict)
+			s.state.Outbox[opID] = slot
+			if outcome, err := s.persistLocked("ApplySlotReceipt", opID); err != nil {
+				if outcome == durable.OutcomeNotReplaced {
+					s.state.Outbox[opID] = prevSlot
+				}
+				return cloneOutboxSlot(s.state.Outbox[opID]), false, errors.Join(ErrReceiptConflict, err)
+			}
+		}
+		return cloneOutboxSlot(slot), false, fmt.Errorf("%w: op=%s recorded=(%s,%s,%d) incoming=(%s,%s,%d)",
+			ErrReceiptConflict, opID, slot.Status, slot.ReceiptRef, slot.ActualCost, status, receiptRef, actualCost)
+	}
+	if slot.Status == SlotPlanned {
+		return OutboxSlot{}, false, fmt.Errorf("%w: slot %s has not crossed sending boundary", ErrInvalidSlotState, opID)
+	}
+	prevSlot := cloneOutboxSlot(slot)
+	prevSnap := s.budget.Snapshot()
+	if err := s.budget.Settle(opID, actualCost); err != nil {
+		return OutboxSlot{}, false, err
+	}
+	slot.Status = status
+	slot.ActualCost = actualCost
+	slot.ReceiptRef = receiptRef
+	slot.LastDisposition = disp
+	s.state.Outbox[opID] = slot
+	s.state.Budget = s.budget.Snapshot()
+	if outcome, err := s.persistLocked("ApplySlotReceipt", opID); err != nil {
+		if outcome == durable.OutcomeNotReplaced {
+			s.state.Outbox[opID] = prevSlot
+			_ = s.budget.Restore(prevSnap)
+			s.state.Budget = prevSnap
+		}
+		return OutboxSlot{}, false, err
+	}
+	return cloneOutboxSlot(slot), true, nil
+}
+
 // Slots returns an ordered copy of all OutboxSlot entries.
 func (s *DurableStore) Slots() []OutboxSlot {
 	s.mu.Lock()
@@ -875,10 +1259,21 @@ func (s *DurableStore) Slots() []OutboxSlot {
 	out := make([]OutboxSlot, 0, len(s.state.OutboxOrder))
 	for _, id := range s.state.OutboxOrder {
 		if slot, ok := s.state.Outbox[id]; ok {
-			out = append(out, slot)
+			out = append(out, cloneOutboxSlot(slot))
 		}
 	}
 	return out
+}
+
+// SlotByID returns a copy of the OutboxSlot for opID, if present.
+func (s *DurableStore) SlotByID(opID string) (OutboxSlot, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	slot, ok := s.state.Outbox[opID]
+	if !ok {
+		return OutboxSlot{}, false
+	}
+	return cloneOutboxSlot(slot), true
 }
 
 // Decisions returns a copy of all committed DecisionRecords.
@@ -888,10 +1283,76 @@ func (s *DurableStore) Decisions() map[string]DecisionRecord {
 	out := make(map[string]DecisionRecord, len(s.state.Decisions))
 	maps.Copy(out, s.state.Decisions)
 	for k, v := range out {
-		v.OperationIDs = slices.Clone(v.OperationIDs)
-		out[k] = v
+		out[k] = cloneDecisionRecord(v)
 	}
 	return out
+}
+
+// DecisionByID returns a copy of the committed DecisionRecord for decID.
+func (s *DurableStore) DecisionByID(decID string) (DecisionRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.state.Decisions[decID]
+	if !ok {
+		return DecisionRecord{}, false
+	}
+	return cloneDecisionRecord(rec), true
+}
+
+// DecisionByTrigger returns the earliest committed DecisionRecord for trigger
+// (typically RequestKey.Digest()), preserving compatibility with legacy stores
+// created before triggerDecisions indexing.
+func (s *DurableStore) DecisionByTrigger(trigger string) (DecisionRecord, bool) {
+	if trigger == "" {
+		return DecisionRecord{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if decID, ok := s.state.TriggerDecisions[trigger]; ok {
+		if rec, exists := s.state.Decisions[decID]; exists {
+			return cloneDecisionRecord(rec), true
+		}
+	}
+	var (
+		best  DecisionRecord
+		found bool
+	)
+	for _, rec := range s.state.Decisions {
+		if rec.Key.Trigger != trigger {
+			continue
+		}
+		if !found || rec.Revision < best.Revision || (rec.Revision == best.Revision && rec.DecisionID < best.DecisionID) {
+			best = rec
+			found = true
+		}
+	}
+	if !found {
+		return DecisionRecord{}, false
+	}
+	return cloneDecisionRecord(best), true
+}
+
+// RequestByKey returns the persisted IntakeRecord for keyDigest, if present.
+func (s *DurableStore) RequestByKey(keyDigest string) (IntakeRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.state.Requests[keyDigest]
+	return rec, ok
+}
+
+// Cursor returns the number of intake items committed so far.
+func (s *DurableStore) Cursor() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state.Cursor
+}
+
+// CommitmentState returns a defensive copy of the persisted opaque commitment
+// state JSON blob, or nil if unset.
+func (s *DurableStore) CommitmentState() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.state.CommitmentState)
 }
 
 // Requests returns an ordered copy of all persisted IntakeRecords.
