@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/WillBeebe/ada-conversation v0.2.0
 	github.com/WillBeebe/eventum v0.5.0
-	github.com/WillBeebe/mater v0.4.0
+	github.com/WillBeebe/mater v0.5.0
 	github.com/WillBeebe/memoria v0.2.1-0.20261225181841-48678821fb09
 	github.com/WillBeebe/memoria/mater v0.3.0
 	github.com/WillBeebe/nectere/v2 v2.7.0
