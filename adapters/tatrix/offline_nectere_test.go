@@ -30,6 +30,7 @@ func buildFakeReplayBinary(t *testing.T, name, goSrc string) (string, string) {
 	outBin := filepath.Join(t.TempDir(), name)
 	cmd := exec.Command("go", "build", "-o", outBin, ".")
 	cmd.Dir = srcDir
+	cmd.Env = append(os.Environ(), "GOWORK=off")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fake %s: %v\n%s", name, err, string(out))
 	}
