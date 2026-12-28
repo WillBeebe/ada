@@ -299,7 +299,14 @@ func TestOpenHostLoopbackServeBearerAuthAndCancellation(t *testing.T) {
 		cancel()
 		t.Fatalf("unauth /health: %v", err)
 	}
+	// Finish the response before the next request. Leaving it unread lets
+	// the transport race a spare connection against server shutdown.
+	_, drainErr := io.Copy(io.Discard, unauthResp.Body)
 	unauthResp.Body.Close()
+	if drainErr != nil {
+		cancel()
+		t.Fatal(drainErr)
+	}
 	if unauthResp.StatusCode != http.StatusUnauthorized {
 		cancel()
 		t.Fatalf("unauth /health status=%d, want 401", unauthResp.StatusCode)

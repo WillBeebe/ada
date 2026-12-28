@@ -422,6 +422,22 @@ func TestStagingConflictingWritersSingleWinner(t *testing.T) {
 
 	const writers = 8
 	start := make(chan struct{})
+	// A writer that first reads after the winner commits fails before
+	// staging an object. To exercise orphan cleanup for every losing pin,
+	// race the commits only once every object has been written.
+	var staged atomic.Int32
+	allStaged := make(chan struct{})
+	beforeCommit := func(StagingIndex, *CandidatePin) error {
+		if staged.Add(1) == writers {
+			close(allStaged)
+		}
+		select {
+		case <-allStaged:
+			return nil
+		case <-time.After(5 * time.Second):
+			return errors.New("not all racers staged a candidate")
+		}
+	}
 	var wg sync.WaitGroup
 	var winners atomic.Int32
 	var conflicts atomic.Int32
@@ -433,9 +449,10 @@ func TestStagingConflictingWritersSingleWinner(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			w, wErr := NewCASStoreWithConfig(dir, CASStoreConfig{
-				Backend: StagingBackendInjected,
-				Store:   ws,
-				Owner:   fmt.Sprintf("racer-%d", i),
+				Backend:           StagingBackendInjected,
+				Store:             ws,
+				Owner:             fmt.Sprintf("racer-%d", i),
+				BeforeIndexCommit: beforeCommit,
 			})
 			if wErr != nil {
 				errs <- wErr
