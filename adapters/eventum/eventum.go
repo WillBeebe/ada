@@ -31,6 +31,7 @@ import (
 )
 
 const (
+	defaultIssuer    = "ada-eventum"
 	defaultSwarmID   = "ada-eventum"
 	defaultPrincipal = "ada-eventum-adapter"
 	defaultPageSize  = 64
@@ -41,6 +42,7 @@ const (
 // RepairPayload optionally encodes explicit Eventum/Nectere review repair
 // metadata inside ada.OutboxSlot.Payload as a JSON object.
 type RepairPayload struct {
+	Namespace                string                   `json:"namespace,omitempty"`
 	SwarmID                  string                   `json:"swarmId,omitempty"`
 	TaskName                 string                   `json:"taskName,omitempty"`
 	SlotID                   string                   `json:"slotId,omitempty"`
@@ -71,10 +73,14 @@ type ReceiverConfig struct {
 	Store               *reviewwatch.SQLiteStore
 	Port                evnectere.ReviewPort
 	Clock               contract.Clock
+	Issuer              string
+	Namespace           string
 	DefaultSwarmID      string
 	CallerPrincipal     string
 	DefaultCost         int64
 	DisableDurableDedup bool
+	ResolveTarget       func(ctx context.Context, slot ada.OutboxSlot) (RepairPayload, bool, error)
+	Authority           RuntimeAuthority
 	Faults              *Faults
 }
 
@@ -84,22 +90,40 @@ type Receiver struct {
 	store               *reviewwatch.SQLiteStore
 	port                evnectere.ReviewPort
 	clock               contract.Clock
+	issuer              string
+	namespace           string
 	defaultSwarmID      string
 	principal           string
 	defaultCost         int64
 	disableDurableDedup bool
+	resolveTarget       func(ctx context.Context, slot ada.OutboxSlot) (RepairPayload, bool, error)
+	authority           RuntimeAuthority
 	faults              *Faults
 
-	mu    sync.Mutex
-	execs map[string]int
+	mu                 sync.Mutex
+	execs              map[string]int
+	blockedReasons     map[string]string
+	authorityDecisions map[string]SideAssessment
 }
 
-var _ ada.Receiver = (*Receiver)(nil)
+var (
+	_ ada.Receiver = (*Receiver)(nil)
+	_ interface {
+		Issuer() string
+	} = (*Receiver)(nil)
+)
 
 // NewReceiver constructs a live Eventum Receiver backed by cfg.Store.
 func NewReceiver(cfg ReceiverConfig) (*Receiver, error) {
 	if cfg.Store == nil {
 		return nil, errors.New("adapters/eventum: reviewwatch SQLiteStore is required")
+	}
+	issuer, err := delivery.ValidateIssuer(cfg.Issuer, defaultIssuer)
+	if err != nil {
+		return nil, fmt.Errorf("adapters/eventum: %w", err)
+	}
+	if err := delivery.ValidateNamespace(cfg.Namespace); err != nil {
+		return nil, fmt.Errorf("adapters/eventum: %w", err)
 	}
 	clk := cfg.Clock
 	if clk == nil {
@@ -117,13 +141,25 @@ func NewReceiver(cfg ReceiverConfig) (*Receiver, error) {
 		store:               cfg.Store,
 		port:                cfg.Port,
 		clock:               clk,
+		issuer:              issuer,
+		namespace:           cfg.Namespace,
 		defaultSwarmID:      swarmID,
 		principal:           principal,
 		defaultCost:         cfg.DefaultCost,
 		disableDurableDedup: cfg.DisableDurableDedup,
+		resolveTarget:       cfg.ResolveTarget,
+		authority:           cfg.Authority,
 		faults:              cfg.Faults,
 		execs:               make(map[string]int),
+		blockedReasons:      make(map[string]string),
+		authorityDecisions:  make(map[string]SideAssessment),
 	}, nil
+}
+
+// Issuer returns the receiver's pinned issuer identity (default "ada-eventum")
+// so CommitmentHost pins a real adapter issuer rather than "local-receiver".
+func (r *Receiver) Issuer() string {
+	return r.issuer
 }
 
 // DurableDeduplication reports whether durable EffectKey + CanonicalDigest
@@ -150,13 +186,22 @@ func (r *Receiver) Send(ctx context.Context, slot ada.OutboxSlot) (ada.DeliveryR
 		return ada.DeliveryReceipt{}, errors.New("adapters/eventum: slot operation ID is required")
 	}
 
-	req, err := r.buildRepairRequest(slot)
+	guard := sendDispatchGuardFromContext(ctx)
+	if guard != nil && (guard.receiver != r || slot.OperationID != guard.opID) {
+		return ada.DeliveryReceipt{}, fmt.Errorf("adapters/eventum: %w: send context bound to another receiver or operation", ErrAuthorityOwnershipFenced)
+	}
+
+	req, err := r.buildRepairRequest(ctx, slot)
 	if err != nil {
 		return ada.DeliveryReceipt{}, err
 	}
 	digest, err := req.CanonicalDigest()
 	if err != nil {
 		return ada.DeliveryReceipt{}, fmt.Errorf("adapters/eventum: canonical digest: %w", err)
+	}
+	if guard != nil && !delivery.SameRepairTarget(req, digest, guard.expectedReq, guard.expectedDig) {
+		r.recordBlockedReason(slot.OperationID, "runtime_target_mismatch")
+		return ada.DeliveryReceipt{}, fmt.Errorf("adapters/eventum: %w: %w: send-time target diverged from authorized target", ErrInvalidAuthorityEnvelope, ErrTargetMismatch)
 	}
 
 	existing, found, err := r.store.GetRepairIntent(ctx, slot.OperationID)
@@ -168,8 +213,15 @@ func (r *Receiver) Send(ctx context.Context, slot ada.OutboxSlot) (ada.DeliveryR
 			return ada.DeliveryReceipt{}, fmt.Errorf("adapters/eventum: conflicting digest for %q", slot.OperationID)
 		}
 		if existing.Status == reviewwatch.IntentResolved && !r.disableDurableDedup {
+			if guard != nil {
+				guard.invoked.Store(true)
+			}
 			return r.receiptFromIntent(existing, slot.MaxCost), nil
 		}
+	}
+
+	if err := r.enforceSendAuthority(ctx, guard, slot, req, digest); err != nil {
+		return ada.DeliveryReceipt{}, err
 	}
 
 	now := r.clock.Now().UTC()
@@ -234,10 +286,16 @@ func (r *Receiver) Send(ctx context.Context, slot ada.OutboxSlot) (ada.DeliveryR
 	if r.port != nil {
 		res, err = r.port.RepairPendingSlot(ctx, req)
 		if err != nil {
+			if delivery.IsAuthError(err) {
+				r.recordBlockedReason(slot.OperationID, "runtime_auth_denied:"+err.Error())
+			}
 			return ada.DeliveryReceipt{}, fmt.Errorf("adapters/eventum: review port repair: %w", err)
 		}
 		if _, cerr := delivery.ClassifyRepairOutcome(res, digest); cerr != nil {
 			return ada.DeliveryReceipt{}, fmt.Errorf("adapters/eventum: repair outcome: %w", cerr)
+		}
+		if res.Outcome == evnectere.RepairBlocked {
+			r.recordBlockedReason(slot.OperationID, res.BlockedReason)
 		}
 	} else {
 		res = evnectere.RepairPendingSlotResult{
@@ -282,7 +340,7 @@ func (r *Receiver) Lookup(ctx context.Context, opID string) (effect.Lookup, ada.
 	}
 	if !found {
 		if r.port != nil {
-			scope := evnectere.ReviewScope{SwarmID: r.defaultSwarmID, CallerPrincipal: r.principal}
+			scope := evnectere.ReviewScope{Namespace: r.namespace, SwarmID: r.defaultSwarmID, CallerPrincipal: r.principal}
 			res, lerr := r.port.LookupRepair(ctx, scope, opID, "")
 			if lerr != nil {
 				return effect.Uncertain, ada.DeliveryReceipt{}, lerr
@@ -387,10 +445,32 @@ func (r *Receiver) persistResolution(ctx context.Context, intent *reviewwatch.Re
 	return nil
 }
 
-func (r *Receiver) buildRepairRequest(slot ada.OutboxSlot) (evnectere.RepairPendingSlotRequest, error) {
+func (r *Receiver) buildRepairRequest(ctx context.Context, slot ada.OutboxSlot) (evnectere.RepairPendingSlotRequest, error) {
+	if int64(len(slot.Payload)) > delivery.DefaultMaxPayloadBytes {
+		return evnectere.RepairPendingSlotRequest{}, fmt.Errorf("adapters/eventum: %w", delivery.ErrPayloadTooLarge)
+	}
 	var parsed RepairPayload
-	if _, err := delivery.DecodeJSONObjectPrefix(slot.Payload, &parsed, delivery.DecodeOptions{MaxBytes: delivery.DefaultMaxPayloadBytes}); err != nil {
-		return evnectere.RepairPendingSlotRequest{}, fmt.Errorf("adapters/eventum: decode repair payload: %w", err)
+	resolved := false
+	if r.resolveTarget != nil {
+		rp, ok, err := r.resolveTarget(ctx, slot)
+		if err != nil {
+			return evnectere.RepairPendingSlotRequest{}, fmt.Errorf("adapters/eventum: resolve repair target: %w", err)
+		}
+		if ok {
+			parsed = rp
+			resolved = true
+		}
+	}
+	if !resolved {
+		if _, err := delivery.DecodeJSONObjectPrefix(slot.Payload, &parsed, delivery.DecodeOptions{MaxBytes: delivery.DefaultMaxPayloadBytes}); err != nil {
+			return evnectere.RepairPendingSlotRequest{}, fmt.Errorf("adapters/eventum: decode repair payload: %w", err)
+		}
+	}
+	if err := delivery.ValidateNamespace(parsed.Namespace); err != nil {
+		return evnectere.RepairPendingSlotRequest{}, fmt.Errorf("adapters/eventum: %w", err)
+	}
+	if r.namespace != "" && parsed.Namespace != "" && r.namespace != parsed.Namespace {
+		return evnectere.RepairPendingSlotRequest{}, fmt.Errorf("adapters/eventum: %w: payload namespace %q does not match receiver namespace %q", delivery.ErrInvalidAuthorityEnvelope, parsed.Namespace, r.namespace)
 	}
 
 	// Preserve explicit IDs/assignments verbatim (TrimSpace only); sanitize only derived fallbacks.
@@ -458,6 +538,11 @@ func (r *Receiver) buildRepairRequest(slot ada.OutboxSlot) (evnectere.RepairPend
 		return evnectere.RepairPendingSlotRequest{}, err
 	}
 	req.ReasonCode = reasonCode
+	if ns := strings.TrimSpace(parsed.Namespace); ns != "" {
+		req.Scope.Namespace = ns
+	} else if r.namespace != "" {
+		req.Scope.Namespace = r.namespace
+	}
 	req.RequestedBy = r.principal
 	req.RequestedAt = r.clock.Now().UTC()
 	if err := req.Validate(); err != nil {

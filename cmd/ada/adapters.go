@@ -23,17 +23,24 @@ import (
 )
 
 type adapterReport struct {
-	Adapter             string `json:"adapter"`
-	SlotsApplied        int    `json:"slotsApplied"`
-	DuplicateExecutions int    `json:"duplicateExecutions"`
-	BudgetSpent         int64  `json:"budgetSpent"`
-	BudgetHeld          int64  `json:"budgetHeld"`
-	MemoryIndexed       int    `json:"memoryIndexed"`
-	MemoryBuild         int    `json:"memoryBuild"`
-	MemoryDigest        string `json:"memoryDigest"`
-	RebuildParity       bool   `json:"rebuildParity"`
-	ReconciledEvents    int    `json:"reconciledEvents,omitempty"`
-	Status              string `json:"status"`
+	Adapter                  string           `json:"adapter"`
+	SlotsApplied             int              `json:"slotsApplied"`
+	DuplicateExecutions      int              `json:"duplicateExecutions"`
+	BudgetSpent              int64            `json:"budgetSpent"`
+	BudgetHeld               int64            `json:"budgetHeld"`
+	MemoryIndexed            int              `json:"memoryIndexed"`
+	MemoryBuild              int              `json:"memoryBuild"`
+	MemoryDigest             string           `json:"memoryDigest"`
+	RebuildParity            bool             `json:"rebuildParity"`
+	ReconciledEvents         int              `json:"reconciledEvents,omitempty"`
+	Status                   string           `json:"status"`
+	Mode                     string           `json:"mode,omitempty"`
+	VetoMatrix               []a02VetoRow     `json:"vetoMatrix,omitempty"`
+	CorrectionToReceiptTrace []a02TraceStep   `json:"correctionToReceiptTrace,omitempty"`
+	TestedPins               *a02TestedPins   `json:"testedPins,omitempty"`
+	AdapterProof             *a02AdapterProof `json:"adapterProof,omitempty"`
+	Counters                 *a02Counters     `json:"counters,omitempty"`
+	MissingCounters          []string         `json:"missingCounters,omitempty"`
 }
 
 func runEventumAdapter(ctx context.Context, out io.Writer, stateDir string) error {
@@ -74,11 +81,19 @@ func runAdapters(ctx context.Context, out io.Writer, stateDir string) error {
 	if err != nil {
 		return err
 	}
+	matrix, trace, proof, counters := mergeA02AdapterReports(evReport, necReport)
 	return json.NewEncoder(out).Encode(map[string]any{
-		"mode":    "adapters",
-		"eventum": evReport,
-		"nectere": necReport,
-		"status":  "ok",
+		"mode":                     "adapters",
+		"evidenceMode":             a02EvidenceMode,
+		"eventum":                  evReport,
+		"nectere":                  necReport,
+		"vetoMatrix":               matrix,
+		"correctionToReceiptTrace": trace,
+		"testedPins":               a02ReadTestedPins(),
+		"adapterProof":             proof,
+		"counters":                 counters,
+		"missingCounters":          a02DefaultMissingCounters(),
+		"status":                   "ok",
 	})
 }
 
@@ -457,17 +472,28 @@ func verifyEventumAdapter(ctx context.Context, stateDir string) (adapterReport, 
 	if err != nil {
 		return adapterReport{}, err
 	}
+	a02Res, err := runEventumA02Drill(ctx, filepath.Join(dir, "a02"))
+	if err != nil {
+		return adapterReport{}, err
+	}
 	return adapterReport{
-		Adapter:             "eventum",
-		SlotsApplied:        len(slots),
-		DuplicateExecutions: dupExecs,
-		BudgetSpent:         obStore3.Budget().Spent(),
-		BudgetHeld:          obStore3.Budget().Held(),
-		MemoryIndexed:       gen1.Report.Indexed,
-		MemoryBuild:         fw.Build,
-		MemoryDigest:        gen1.Report.LogicalDigest,
-		RebuildParity:       true,
-		Status:              "ok",
+		Adapter:                  "eventum",
+		SlotsApplied:             len(slots),
+		DuplicateExecutions:      dupExecs,
+		BudgetSpent:              obStore3.Budget().Spent(),
+		BudgetHeld:               obStore3.Budget().Held(),
+		MemoryIndexed:            gen1.Report.Indexed,
+		MemoryBuild:              fw.Build,
+		MemoryDigest:             gen1.Report.LogicalDigest,
+		RebuildParity:            true,
+		Status:                   "ok",
+		Mode:                     a02EvidenceMode,
+		VetoMatrix:               a02Res.VetoMatrix,
+		CorrectionToReceiptTrace: a02Res.Trace,
+		TestedPins:               a02Res.Pins,
+		AdapterProof:             a02Res.Proof,
+		Counters:                 a02Res.Counters,
+		MissingCounters:          a02Res.MissingCounters,
 	}, nil
 }
 
@@ -867,17 +893,28 @@ func verifyNectereAdapter(ctx context.Context, stateDir string) (adapterReport, 
 	if err != nil {
 		return adapterReport{}, err
 	}
+	a02Res, err := runNectereA02Drill(ctx, filepath.Join(dir, "a02"))
+	if err != nil {
+		return adapterReport{}, err
+	}
 	return adapterReport{
-		Adapter:             "nectere",
-		SlotsApplied:        len(slots),
-		DuplicateExecutions: dupExecs,
-		BudgetSpent:         obStore3.Budget().Spent(),
-		BudgetHeld:          obStore3.Budget().Held(),
-		MemoryIndexed:       gen1.Report.Indexed,
-		MemoryBuild:         fw.Build,
-		MemoryDigest:        gen1.Report.LogicalDigest,
-		RebuildParity:       true,
-		ReconciledEvents:    len(obsResp.Events),
-		Status:              "ok",
+		Adapter:                  "nectere",
+		SlotsApplied:             len(slots),
+		DuplicateExecutions:      dupExecs,
+		BudgetSpent:              obStore3.Budget().Spent(),
+		BudgetHeld:               obStore3.Budget().Held(),
+		MemoryIndexed:            gen1.Report.Indexed,
+		MemoryBuild:              fw.Build,
+		MemoryDigest:             gen1.Report.LogicalDigest,
+		RebuildParity:            true,
+		ReconciledEvents:         len(obsResp.Events),
+		Status:                   "ok",
+		Mode:                     a02EvidenceMode,
+		VetoMatrix:               a02Res.VetoMatrix,
+		CorrectionToReceiptTrace: a02Res.Trace,
+		TestedPins:               a02Res.Pins,
+		AdapterProof:             a02Res.Proof,
+		Counters:                 a02Res.Counters,
+		MissingCounters:          a02Res.MissingCounters,
 	}, nil
 }

@@ -31,6 +31,7 @@ import (
 )
 
 const (
+	defaultIssuer    = "ada-nectere"
 	defaultSwarmID   = "ada-nectere"
 	defaultPrincipal = "ada-nectere-adapter"
 	defaultPageSize  = 64
@@ -48,6 +49,7 @@ func DecisionIDForOperation(opID string) string {
 // ActionPayload optionally encodes explicit Nectere TurnLoop/ReviewPort fields
 // inside ada.OutboxSlot.Payload as JSON (bounded to delivery.DefaultMaxPayloadBytes, 1 MiB).
 type ActionPayload struct {
+	Namespace          string                   `json:"namespace,omitempty"`
 	SwarmID            string                   `json:"swarmId,omitempty"`
 	TaskName           string                   `json:"taskName,omitempty"`
 	SlotID             string                   `json:"slotId,omitempty"`
@@ -74,10 +76,14 @@ type ReceiverConfig struct {
 	Outbox              *turnloopapi.OutboxStore
 	ReviewPort          evnectere.ReviewPort
 	Clock               contract.Clock
+	Issuer              string
+	Namespace           string
 	DefaultSwarmID      string
 	CallerPrincipal     string
 	DefaultCost         int64
 	DisableDurableDedup bool
+	ResolveTarget       func(ctx context.Context, slot ada.OutboxSlot) (ActionPayload, bool, error)
+	Authority           RuntimeAuthority
 	Faults              *Faults
 }
 
@@ -87,22 +93,40 @@ type Receiver struct {
 	outbox              *turnloopapi.OutboxStore
 	port                evnectere.ReviewPort
 	clock               contract.Clock
+	issuer              string
+	namespace           string
 	defaultSwarmID      string
 	principal           string
 	defaultCost         int64
 	disableDurableDedup bool
+	resolveTarget       func(ctx context.Context, slot ada.OutboxSlot) (ActionPayload, bool, error)
+	authority           RuntimeAuthority
 	faults              *Faults
 
-	mu    sync.Mutex
-	execs map[string]int
+	mu                 sync.Mutex
+	execs              map[string]int
+	blockedReasons     map[string]string
+	authorityDecisions map[string]SideAssessment
 }
 
-var _ ada.Receiver = (*Receiver)(nil)
+var (
+	_ ada.Receiver = (*Receiver)(nil)
+	_ interface {
+		Issuer() string
+	} = (*Receiver)(nil)
+)
 
 // NewReceiver constructs a live Nectere Receiver backed by cfg.Outbox.
 func NewReceiver(cfg ReceiverConfig) (*Receiver, error) {
 	if cfg.Outbox == nil {
 		return nil, errors.New("adapters/nectere: turnloopapi OutboxStore is required")
+	}
+	issuer, err := delivery.ValidateIssuer(cfg.Issuer, defaultIssuer)
+	if err != nil {
+		return nil, fmt.Errorf("adapters/nectere: %w", err)
+	}
+	if err := delivery.ValidateNamespace(cfg.Namespace); err != nil {
+		return nil, fmt.Errorf("adapters/nectere: %w", err)
 	}
 	clk := cfg.Clock
 	if clk == nil {
@@ -114,13 +138,25 @@ func NewReceiver(cfg ReceiverConfig) (*Receiver, error) {
 		outbox:              cfg.Outbox,
 		port:                cfg.ReviewPort,
 		clock:               clk,
+		issuer:              issuer,
+		namespace:           cfg.Namespace,
 		defaultSwarmID:      swarmID,
 		principal:           principal,
 		defaultCost:         cfg.DefaultCost,
 		disableDurableDedup: cfg.DisableDurableDedup,
+		resolveTarget:       cfg.ResolveTarget,
+		authority:           cfg.Authority,
 		faults:              cfg.Faults,
 		execs:               make(map[string]int),
+		blockedReasons:      make(map[string]string),
+		authorityDecisions:  make(map[string]SideAssessment),
 	}, nil
+}
+
+// Issuer returns the receiver's pinned issuer identity (default "ada-nectere")
+// so CommitmentHost pins a real adapter issuer rather than "local-receiver".
+func (r *Receiver) Issuer() string {
+	return r.issuer
 }
 
 // DurableDeduplication reports whether durable outbox + ReviewPort EffectKey
@@ -145,6 +181,33 @@ func (r *Receiver) Send(ctx context.Context, slot ada.OutboxSlot) (ada.DeliveryR
 		return ada.DeliveryReceipt{}, fmt.Errorf("adapters/nectere: %w", err)
 	}
 
+	guard := sendDispatchGuardFromContext(ctx)
+	if guard != nil && (guard.receiver != r || opID != guard.opID) {
+		return ada.DeliveryReceipt{}, fmt.Errorf("adapters/nectere: %w: send context bound to another receiver or operation", ErrAuthorityOwnershipFenced)
+	}
+
+	var (
+		req      evnectere.RepairPendingSlotRequest
+		swarmID  string
+		digest   string
+		builtReq bool
+	)
+	if guard != nil {
+		req, swarmID, err = r.buildRepairRequest(ctx, opID, slot)
+		if err != nil {
+			return ada.DeliveryReceipt{}, err
+		}
+		digest, err = req.CanonicalDigest()
+		if err != nil {
+			return ada.DeliveryReceipt{}, fmt.Errorf("adapters/nectere: canonical digest: %w", err)
+		}
+		if !delivery.SameRepairTarget(req, digest, guard.expectedReq, guard.expectedDig) {
+			r.recordBlockedReason(opID, "runtime_target_mismatch")
+			return ada.DeliveryReceipt{}, fmt.Errorf("adapters/nectere: %w: %w: send-time target diverged from authorized target", ErrInvalidAuthorityEnvelope, ErrTargetMismatch)
+		}
+		builtReq = true
+	}
+
 	decisionID := DecisionIDForOperation(opID)
 	existing, found, err := r.outbox.LookupAction(ctx, decisionID, opID)
 	if err != nil {
@@ -153,15 +216,34 @@ func (r *Receiver) Send(ctx context.Context, slot ada.OutboxSlot) (ada.DeliveryR
 	if found && !r.disableDurableDedup {
 		switch existing.Status {
 		case turnloopapi.OutboxApplied:
+			if guard != nil {
+				guard.invoked.Store(true)
+			}
 			return r.receiptFromAction(existing, slot.MaxCost), nil
 		case turnloopapi.OutboxRejected, turnloopapi.OutboxStale:
+			if guard != nil {
+				guard.invoked.Store(true)
+			}
 			return r.receiptFromAction(existing, 0), nil
 		}
 	}
 
-	req, swarmID, err := r.buildRepairRequest(opID, slot)
-	if err != nil {
-		return ada.DeliveryReceipt{}, err
+	if !builtReq {
+		req, swarmID, err = r.buildRepairRequest(ctx, opID, slot)
+		if err != nil {
+			return ada.DeliveryReceipt{}, err
+		}
+	}
+	if r.authority != nil || guard != nil {
+		if !builtReq {
+			digest, err = req.CanonicalDigest()
+			if err != nil {
+				return ada.DeliveryReceipt{}, fmt.Errorf("adapters/nectere: canonical digest: %w", err)
+			}
+		}
+		if err := r.enforceSendAuthority(ctx, guard, opID, slot, req, digest); err != nil {
+			return ada.DeliveryReceipt{}, err
+		}
 	}
 	now := r.clock.Now().UTC()
 
@@ -197,6 +279,9 @@ func (r *Receiver) Send(ctx context.Context, slot ada.OutboxSlot) (ada.DeliveryR
 	if r.port != nil {
 		res, pErr := r.port.RepairPendingSlot(ctx, req)
 		if pErr != nil {
+			if delivery.IsAuthError(pErr) {
+				r.recordBlockedReason(opID, "runtime_auth_denied:"+pErr.Error())
+			}
 			return ada.DeliveryReceipt{}, fmt.Errorf("adapters/nectere: review port repair: %w", pErr)
 		}
 		if dig := strings.TrimSpace(res.ReceiptDigest); dig != "" {
@@ -213,6 +298,9 @@ func (r *Receiver) Send(ctx context.Context, slot ada.OutboxSlot) (ada.DeliveryR
 		case delivery.OutcomeBlocked, delivery.OutcomeSuperseded:
 			applyStatus = turnloopapi.ApplyRejected
 			outStatus = turnloopapi.OutboxRejected
+			if cls.Kind == delivery.OutcomeBlocked {
+				r.recordBlockedReason(opID, res.BlockedReason)
+			}
 		}
 	}
 
@@ -236,7 +324,7 @@ func (r *Receiver) lookupPortAndHeal(ctx context.Context, swarmID, normID string
 	if r.port == nil {
 		return effect.Uncertain, ada.DeliveryReceipt{}, nil
 	}
-	res, lerr := r.port.LookupRepair(ctx, evnectere.ReviewScope{SwarmID: swarmID, CallerPrincipal: r.principal}, normID, "")
+	res, lerr := r.port.LookupRepair(ctx, evnectere.ReviewScope{Namespace: r.namespace, SwarmID: swarmID, CallerPrincipal: r.principal}, normID, "")
 	lookup := reviewwatch.MapRepairLookupToMaterEffect(res, lerr)
 	if lerr != nil {
 		return effect.Uncertain, ada.DeliveryReceipt{}, lerr
@@ -289,10 +377,32 @@ func (r *Receiver) Lookup(ctx context.Context, opID string) (effect.Lookup, ada.
 	}
 }
 
-func (r *Receiver) buildRepairRequest(opID string, slot ada.OutboxSlot) (evnectere.RepairPendingSlotRequest, string, error) {
+func (r *Receiver) buildRepairRequest(ctx context.Context, opID string, slot ada.OutboxSlot) (evnectere.RepairPendingSlotRequest, string, error) {
+	if int64(len(slot.Payload)) > delivery.DefaultMaxPayloadBytes {
+		return evnectere.RepairPendingSlotRequest{}, "", fmt.Errorf("adapters/nectere: %w", delivery.ErrPayloadTooLarge)
+	}
 	var parsed ActionPayload
-	if _, err := delivery.DecodeJSONObjectPrefix(slot.Payload, &parsed, delivery.DecodeOptions{MaxBytes: delivery.DefaultMaxPayloadBytes}); err != nil {
-		return evnectere.RepairPendingSlotRequest{}, "", fmt.Errorf("adapters/nectere: decode action payload: %w", err)
+	resolved := false
+	if r.resolveTarget != nil {
+		ap, ok, err := r.resolveTarget(ctx, slot)
+		if err != nil {
+			return evnectere.RepairPendingSlotRequest{}, "", fmt.Errorf("adapters/nectere: resolve action target: %w", err)
+		}
+		if ok {
+			parsed = ap
+			resolved = true
+		}
+	}
+	if !resolved {
+		if _, err := delivery.DecodeJSONObjectPrefix(slot.Payload, &parsed, delivery.DecodeOptions{MaxBytes: delivery.DefaultMaxPayloadBytes}); err != nil {
+			return evnectere.RepairPendingSlotRequest{}, "", fmt.Errorf("adapters/nectere: decode action payload: %w", err)
+		}
+	}
+	if err := delivery.ValidateNamespace(parsed.Namespace); err != nil {
+		return evnectere.RepairPendingSlotRequest{}, "", fmt.Errorf("adapters/nectere: %w", err)
+	}
+	if r.namespace != "" && parsed.Namespace != "" && r.namespace != parsed.Namespace {
+		return evnectere.RepairPendingSlotRequest{}, "", fmt.Errorf("adapters/nectere: %w: payload namespace %q does not match receiver namespace %q", delivery.ErrInvalidAuthorityEnvelope, parsed.Namespace, r.namespace)
 	}
 	var subjSwarm, subjTask, slotRefID string
 	if parsed.Subject != nil {
@@ -335,6 +445,11 @@ func (r *Receiver) buildRepairRequest(opID string, slot ada.OutboxSlot) (evnecte
 		return evnectere.RepairPendingSlotRequest{}, "", err
 	}
 	req.ReasonCode = reasonCode
+	if ns := strings.TrimSpace(parsed.Namespace); ns != "" {
+		req.Scope.Namespace = ns
+	} else if r.namespace != "" {
+		req.Scope.Namespace = r.namespace
+	}
 	req.RequestedBy = r.principal
 	req.RequestedAt = r.clock.Now().UTC()
 	if err := req.Validate(); err != nil {
