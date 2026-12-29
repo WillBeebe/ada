@@ -31,7 +31,7 @@ verify-pgwirecas:
 	@set -eu; \
 	w="$$(mktemp -d)"; \
 	trap 'rm -rf "$$w"' EXIT; \
-	printf 'go 1.26.0\n\nuse (\n\t%s\n\t%s\n)\n' "$$(pwd)" "$$(pwd)/adapters/self/sharedstore/pgwirecas" > "$$w/go.work"; \
+	printf 'go 1.27.0\n\nuse (\n\t%s\n\t%s\n)\n' "$$(pwd)" "$$(pwd)/adapters/self/sharedstore/pgwirecas" > "$$w/go.work"; \
 	GOWORK="$$w/go.work" GOPROXY=off $(GO) -C adapters/self/sharedstore/pgwirecas vet ./...; \
 	GOWORK="$$w/go.work" GOPROXY=off $(GO) -C adapters/self/sharedstore/pgwirecas test -race -shuffle=on -count=1 ./...
 

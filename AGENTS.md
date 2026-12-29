@@ -5,7 +5,7 @@ Ada (`github.com/WillBeebe/ada`, versioned on `main`, tagged `v0.2.0`) is Catena
 ## Language & Tooling Policy (Go + Fari Only — No New Python)
 
 - **Zero new Python:** Never create new `.py` files or inline `python3` blocks in scripts, CI workflows, Makefiles, validation helpers, or tests.
-- **Default to pure Go + Fari:** Keep host runtime, obligation store, projections, live Catena adapters, CLI (`cmd/ada`), and conformance tests in Go 1.26+ with `GOWORK=off GOPROXY=off`; express new decision policies in `.fari` where supported.
+- **Default to pure Go + Fari:** Keep host runtime, obligation store, projections, live Catena adapters, CLI (`cmd/ada`), and conformance tests in Go 1.27+ with `GOWORK=off GOPROXY=off`; express new decision policies in `.fari` where supported.
 
 ## Key Invariants
 
