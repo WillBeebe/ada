@@ -392,10 +392,17 @@ func (r *Receiver) Lookup(ctx context.Context, opID string) (effect.Lookup, ada.
 			}
 			lookup := delivery.OutcomeToLookup(cls, false)
 			if lookup == effect.Applied || lookup == effect.Rejected {
-				if ob, hasOb, obErr := r.store.GetObligation(ctx, intent.SlotKey); obErr == nil && hasOb {
-					_ = r.persistResolution(ctx, &intent, &ob, *res.Result)
+				rcpt := r.receiptFromResult(opID, *res.Result, r.defaultCost)
+				ob, hasOb, obErr := r.store.GetObligation(ctx, intent.SlotKey)
+				if obErr != nil {
+					return lookup, rcpt, fmt.Errorf("adapters/eventum: load obligation for local heal: %w: %w", ada.ErrLocalHeal, obErr)
 				}
-				return lookup, r.receiptFromResult(opID, *res.Result, r.defaultCost), nil
+				if hasOb {
+					if herr := r.persistResolution(ctx, &intent, &ob, *res.Result); herr != nil {
+						return lookup, rcpt, fmt.Errorf("adapters/eventum: heal local resolution: %w: %w", ada.ErrLocalHeal, herr)
+					}
+				}
+				return lookup, rcpt, nil
 			}
 			return lookup, ada.DeliveryReceipt{}, nil
 		}

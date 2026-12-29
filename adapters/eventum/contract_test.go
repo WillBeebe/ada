@@ -1124,10 +1124,13 @@ func TestEventumContractLocalHealFailureOracles(t *testing.T) {
 		if len(outcomes) != 1 || outcomes[0].Lookup != effect.Applied || outcomes[0].Status != ada.SlotApplied {
 			t.Fatalf("ReconcileSending #1 = %+v, want Applied/SlotApplied", outcomes)
 		}
+		if !strings.Contains(outcomes[0].HealError, "injected SaveRepairIntentAndObligation heal failure") {
+			t.Fatalf("outcomes[0].HealError = %q, want injected SaveRepairIntentAndObligation heal failure", outcomes[0].HealError)
+		}
 		if port.repairCalls.Load() != 1 {
 			t.Fatalf("repairCalls = %d, want 1 (zero duplicate sends)", port.repairCalls.Load())
 		}
-		// Local SQLite row is still IntentSentUnknown because heal failed silently.
+		// Local SQLite row is still IntentSentUnknown because heal failed (surfaced in HealError).
 		unhealed, found, err := st.GetRepairIntent(t.Context(), opID)
 		if err != nil || !found || unhealed.Status != reviewwatch.IntentSentUnknown {
 			t.Fatalf("SQLite intent after failed heal = (%+v, found=%v, err=%v), want IntentSentUnknown", unhealed, found, err)
@@ -1164,8 +1167,9 @@ func TestEventumContractLocalHealFailureOracles(t *testing.T) {
 	})
 
 	// Oracle (b): Terminal partial commit where SaveRepairIntentAndObligation succeeds and AppendDecisionLog fails ->
-	// Lookup returns Applied (0 duplicate port calls), leaves IntentResolved with 0 DecisionRecords,
-	// and subsequent direct Lookup short-circuits on IntentResolved without backfilling decision_logs.
+	// Lookup preserves Applied and surfaces ada.ErrLocalHeal wrapping the decision_logs error (0 duplicate port calls),
+	// leaves IntentResolved with 0 DecisionRecords, and subsequent direct Lookup short-circuits on IntentResolved
+	// without backfilling decision_logs.
 	t.Run("terminal_partial_commit_decision_log_not_backfilled", func(t *testing.T) {
 		st, dbPath := openTempReviewWatchStore(t, reviewwatch.SQLiteOptions{Clock: clk})
 		port := &countingReviewPort{inner: env.validPort}
@@ -1195,8 +1199,8 @@ func TestEventumContractLocalHealFailureOracles(t *testing.T) {
 
 		rx2, _ := adaeventum.NewReceiver(adaeventum.ReceiverConfig{Store: st, Port: port, Clock: clk, DefaultSwarmID: env.swarmID, CallerPrincipal: env.principal, DefaultCost: 10})
 		lk1, rcpt1, err := rx2.Lookup(t.Context(), opID)
-		if err != nil || lk1 != effect.Applied || !rcpt1.Applied {
-			t.Fatalf("Lookup #1 (decision_logs blocked) = (%q, %+v, %v), want Applied", lk1, rcpt1, err)
+		if !errors.Is(err, ada.ErrLocalHeal) || !strings.Contains(err.Error(), "injected decision_logs failure") || lk1 != effect.Applied || !rcpt1.Applied {
+			t.Fatalf("Lookup #1 (decision_logs blocked) = (%q, %+v, %v), want Applied with ErrLocalHeal", lk1, rcpt1, err)
 		}
 		if port.repairCalls.Load() != 1 || port.lookupCalls.Load() != 1 {
 			t.Fatalf("port calls after Lookup #1 = (repair=%d, lookup=%d), want (1, 1)", port.repairCalls.Load(), port.lookupCalls.Load())
