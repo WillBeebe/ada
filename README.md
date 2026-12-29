@@ -21,7 +21,7 @@ Preview the included offline example with `go -C ada run ./cmd/ada -mode=tatrix 
 
 ## Run locally
 
-From the parent directory containing sibling `ada`, `mater`, `memoria`, `eventum`, and `nectere` checkouts, with Go 1.26+:
+From the parent directory containing sibling `ada`, `mater`, `memoria`, `eventum`, and `nectere` checkouts, with Go 1.27+:
 
 ```sh
 export GOWORK=off GOPROXY=off
