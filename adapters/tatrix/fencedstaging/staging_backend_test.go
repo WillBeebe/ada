@@ -1,4 +1,4 @@
-package tatrix
+package fencedstaging
 
 import (
 	"context"
@@ -14,10 +14,42 @@ import (
 	"testing"
 	"time"
 
+	"github.com/WillBeebe/ada/tatrix"
 	"github.com/WillBeebe/mater/checkpoint"
 	"github.com/WillBeebe/pgwire/cas"
 	"github.com/WillBeebe/pgwire/cas/wal"
 )
+
+type stagingCAS interface {
+	LoadOrInit(controlDigest string) (tatrix.StagingIndex, error)
+	PinCandidateCAS(expectedVersion uint64, n tatrix.Node, parentPinDigest, candidateName string, combinedFromPins []string) (tatrix.StagingIndex, tatrix.CandidatePin, error)
+	PinCandidateWithPatchCAS(expectedVersion uint64, n tatrix.Node, parentPinDigest, candidateName, patchDigest string, combinedFromPins []string) (tatrix.StagingIndex, tatrix.CandidatePin, error)
+	AdoptCAS(expectedVersion uint64, pinDigest string) (tatrix.StagingIndex, tatrix.CandidatePin, error)
+	RollbackCAS(expectedVersion uint64, targetPinOrNode, reason string, parentEdgesByNode map[string][]string) (tatrix.StagingIndex, tatrix.CandidatePin, []string, error)
+	VerifyAllObjects(ctx context.Context) (tatrix.PinAuditReport, error)
+}
+
+func structuredNode(id string, after ...string) tatrix.Node {
+	return tatrix.Node{
+		ID:                     id,
+		After:                  after,
+		Hypothesis:             "hypothesis-" + id,
+		Baseline:               "control",
+		Comparator:             "control-v1",
+		PrimaryMetric:          "quality_score",
+		SafetyLimits:           []tatrix.SafetyLimit{{Metric: "error_rate", MaxErrorRate: 0.05, MaxTailLatencyMS: 250}},
+		ExposureWindow:         "24h",
+		StoppingRule:           "sequential-sprt",
+		ExpectedCostMillicents: 1000,
+		RollbackPath:           "revert-" + id,
+		Target:                 tatrix.TargetOffline,
+		Origin:                 tatrix.OriginUser,
+	}
+}
+
+func win(id string) tatrix.Result {
+	return tatrix.Result{Decision: "advance", Candidate: id + "-on", Reason: "passed", Evidence: "fixture-" + id}
+}
 
 // faultInjectCASStore wraps a real cas.Store (e.g., *wal.CASStore) to inject
 // deterministic interrupted responses and observe issued lease tokens so tests
@@ -101,9 +133,9 @@ func (f *faultInjectCASStore) tokens() []string {
 	return append([]string(nil), f.observedTokens...)
 }
 
-func runStagingLifecycleSequence(t *testing.T, st *CASStore) ([]StagingIndex, PinAuditReport) {
+func runStagingLifecycleSequence(t *testing.T, st stagingCAS) ([]tatrix.StagingIndex, tatrix.PinAuditReport) {
 	t.Helper()
-	var snapshots []StagingIndex
+	var snapshots []tatrix.StagingIndex
 
 	idx, err := st.LoadOrInit("ctrl-digest-v1")
 	if err != nil {
@@ -117,7 +149,7 @@ func runStagingLifecycleSequence(t *testing.T, st *CASStore) ([]StagingIndex, Pi
 	}
 
 	// Pin node A (child of control) and adopt it.
-	idx, pinA, err := st.PinCandidateCAS(idx.Version, Node{ID: "feat-a", Features: []string{"alpha"}}, "", "alpha-v1", nil)
+	idx, pinA, err := st.PinCandidateCAS(idx.Version, tatrix.Node{ID: "feat-a", Features: []string{"alpha"}}, "", "alpha-v1", nil)
 	if err != nil {
 		t.Fatalf("PinCandidateCAS(feat-a): %v", err)
 	}
@@ -130,20 +162,20 @@ func runStagingLifecycleSequence(t *testing.T, st *CASStore) ([]StagingIndex, Pi
 	snapshots = append(snapshots, idx)
 
 	// Pin divergent sibling B from control -> AdoptCAS must reject with ErrCombinedTestRequired.
-	idx, pinB, err := st.PinCandidateCAS(idx.Version, Node{ID: "feat-b", Features: []string{"beta"}}, "", "beta-v1", nil)
+	idx, pinB, err := st.PinCandidateCAS(idx.Version, tatrix.Node{ID: "feat-b", Features: []string{"beta"}}, "", "beta-v1", nil)
 	if err != nil {
 		t.Fatalf("PinCandidateCAS(feat-b): %v", err)
 	}
 	snapshots = append(snapshots, idx)
 
-	if _, _, err := st.AdoptCAS(idx.Version, pinB.PinDigest); !errors.Is(err, ErrCombinedTestRequired) {
+	if _, _, err := st.AdoptCAS(idx.Version, pinB.PinDigest); !errors.Is(err, tatrix.ErrCombinedTestRequired) {
 		t.Fatalf("expected ErrCombinedTestRequired for divergent sibling, got %v", err)
 	}
 
 	// Pin combined node AB with patch digest referencing both A and B -> AdoptCAS succeeds.
 	idx, pinAB, err := st.PinCandidateWithPatchCAS(
 		idx.Version,
-		Node{ID: "feat-ab", Features: []string{"alpha", "beta"}},
+		tatrix.Node{ID: "feat-ab", Features: []string{"alpha", "beta"}},
 		pinA.PinDigest,
 		"combined-ab",
 		"sha256:patch-ab-001",
@@ -161,13 +193,13 @@ func runStagingLifecycleSequence(t *testing.T, st *CASStore) ([]StagingIndex, Pi
 	snapshots = append(snapshots, idx)
 
 	// Pin linear descendant C on top of AB (plus unrelated sibling D pinned from control).
-	idx, pinC, err := st.PinCandidateCAS(idx.Version, Node{ID: "feat-c", Features: []string{"gamma"}}, pinAB.PinDigest, "gamma-v1", nil)
+	idx, pinC, err := st.PinCandidateCAS(idx.Version, tatrix.Node{ID: "feat-c", Features: []string{"gamma"}}, pinAB.PinDigest, "gamma-v1", nil)
 	if err != nil {
 		t.Fatalf("PinCandidateCAS(feat-c): %v", err)
 	}
 	snapshots = append(snapshots, idx)
 
-	idx, pinD, err := st.PinCandidateCAS(idx.Version, Node{ID: "feat-d", Features: []string{"delta"}}, "", "delta-v1", nil)
+	idx, pinD, err := st.PinCandidateCAS(idx.Version, tatrix.Node{ID: "feat-d", Features: []string{"delta"}}, "", "delta-v1", nil)
 	if err != nil {
 		t.Fatalf("PinCandidateCAS(feat-d): %v", err)
 	}
@@ -199,10 +231,10 @@ func runStagingLifecycleSequence(t *testing.T, st *CASStore) ([]StagingIndex, Pi
 	snapshots = append(snapshots, idx)
 
 	// Late input validation must reject stale node and rolled-back pins, and accept restored pinA/feat-d.
-	if err := idx.ValidateLateInput("node-after-c", nil, ""); !errors.Is(err, ErrRollbackFailed) {
+	if err := idx.ValidateLateInput("node-after-c", nil, ""); !errors.Is(err, tatrix.ErrRollbackFailed) {
 		t.Fatalf("expected ValidateLateInput rejection for stale node, got %v", err)
 	}
-	if err := idx.ValidateLateInput("other", []string{pinC.PinDigest}, ""); !errors.Is(err, ErrRollbackFailed) {
+	if err := idx.ValidateLateInput("other", []string{pinC.PinDigest}, ""); !errors.Is(err, tatrix.ErrRollbackFailed) {
 		t.Fatalf("expected ValidateLateInput rejection for descendant rolled-back pin, got %v", err)
 	}
 	if err := idx.ValidateLateInput("feat-d", []string{pinA.PinDigest}, pinD.PinDigest); err != nil {
@@ -223,7 +255,7 @@ func TestStagingFileAndWALIdenticalOutcomes(t *testing.T) {
 	fileDir := t.TempDir()
 	walDir := t.TempDir()
 
-	fileStore := NewCASStore(fileDir)
+	fileStore := tatrix.NewCASStore(fileDir)
 	walStore, err := OpenWALCASStore(walDir)
 	if err != nil {
 		t.Fatalf("OpenWALCASStore: %v", err)
@@ -251,11 +283,11 @@ func TestStagingFileAndWALIdenticalOutcomes(t *testing.T) {
 
 	// Verify independent active sibling preservation in BOTH backends (when two active pins exist
 	// and one branch is rolled back, the independent active sibling stays active).
-	for _, mode := range []StagingBackend{StagingBackendFile, StagingBackendWAL} {
+	for _, mode := range []tatrix.StagingBackend{tatrix.StagingBackendFile, tatrix.StagingBackendWAL} {
 		t.Run("preserve_active_sibling_"+string(mode), func(t *testing.T) {
 			d := t.TempDir()
-			var st *CASStore
-			if mode == StagingBackendWAL {
+			var st stagingCAS
+			if mode == tatrix.StagingBackendWAL {
 				s, err := OpenWALCASStore(d)
 				if err != nil {
 					t.Fatal(err)
@@ -263,13 +295,13 @@ func TestStagingFileAndWALIdenticalOutcomes(t *testing.T) {
 				defer func() { _ = s.Close() }()
 				st = s
 			} else {
-				st = NewCASStore(d)
+				st = tatrix.NewCASStore(d)
 			}
 			idx, err := st.LoadOrInit("ctrl-sib")
 			if err != nil {
 				t.Fatal(err)
 			}
-			idx, p1, err := st.PinCandidateCAS(idx.Version, Node{ID: "branch-1", Features: []string{"f1"}}, "", "c1", nil)
+			idx, p1, err := st.PinCandidateCAS(idx.Version, tatrix.Node{ID: "branch-1", Features: []string{"f1"}}, "", "c1", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -277,7 +309,7 @@ func TestStagingFileAndWALIdenticalOutcomes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			idx, p2, err := st.PinCandidateCAS(idx.Version, Node{ID: "branch-1-child", Features: []string{"f2"}}, p1.PinDigest, "c2", nil)
+			idx, p2, err := st.PinCandidateCAS(idx.Version, tatrix.Node{ID: "branch-1-child", Features: []string{"f2"}}, p1.PinDigest, "c2", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -298,7 +330,7 @@ func TestStagingFileAndWALIdenticalOutcomes(t *testing.T) {
 
 	// Full Tatrix RunWithOptions + Status + Why + Pause + Resume + Rollback + Replay parity.
 	t.Run("full_tatrix_engine_and_replay_parity", func(t *testing.T) {
-		pol := DefaultStandingAuthorization("operator")
+		pol := tatrix.DefaultStandingAuthorization("operator")
 		pol.SharedSpendCeilingMillicents = 10_000_000
 		root := structuredNode("root")
 		root.Features = []string{"base"}
@@ -308,19 +340,19 @@ func TestStagingFileAndWALIdenticalOutcomes(t *testing.T) {
 		leaf := structuredNode("leaf")
 		leaf.After = []string{"child"}
 		leaf.Features = []string{"leaf"}
-		g := Graph{
+		g := tatrix.Graph{
 			Campaign: "parity-demo",
 			Policy:   &pol,
-			Nodes:    []Node{root, child, leaf},
+			Nodes:    []tatrix.Node{root, child, leaf},
 		}
-		trial := func(ctx context.Context, req Request) (Result, error) {
+		trial := func(ctx context.Context, req tatrix.Request) (tatrix.Result, error) {
 			r := win(req.ID)
 			r.RealizedImpactUSD = 50.0
 			r.ImplCostUSD = 5.0
 			return r, nil
 		}
 
-		runCampaign := func(enableWAL bool) (Report, Report, Report, StagingIndex, WhyExplanation) {
+		runCampaign := func(enableWAL bool) (tatrix.Report, tatrix.Report, tatrix.Report, tatrix.StagingIndex, tatrix.WhyExplanation) {
 			fixedNow := func() time.Time { return time.Date(2026, 12, 26, 13, 0, 0, 0, time.UTC) }
 			dir := t.TempDir()
 			if enableWAL {
@@ -328,7 +360,7 @@ func TestStagingFileAndWALIdenticalOutcomes(t *testing.T) {
 					t.Fatalf("EnableWALStagingBackend: %v", err)
 				}
 			}
-			rep1, err := RunWithOptions(t.Context(), dir, g, "eval-pin-1", trial, RunOptions{SortBy: "realized", SortDesc: true, AutoAdoptWins: true, Now: fixedNow})
+			rep1, err := tatrix.RunWithOptions(t.Context(), dir, g, "eval-pin-1", trial, tatrix.RunOptions{SortBy: "realized", SortDesc: true, AutoAdoptWins: true, Now: fixedNow})
 			if err != nil {
 				t.Fatalf("RunWithOptions(wal=%v): %v", enableWAL, err)
 			}
@@ -336,30 +368,30 @@ func TestStagingFileAndWALIdenticalOutcomes(t *testing.T) {
 			if err := os.Remove(filepath.Join(dir, "report.json")); err != nil && !os.IsNotExist(err) {
 				t.Fatalf("remove report.json: %v", err)
 			}
-			rebuilt, err := Status(t.Context(), dir, "realized", true)
+			rebuilt, err := tatrix.Status(t.Context(), dir, "realized", true)
 			if err != nil {
 				t.Fatalf("Status replay(wal=%v): %v", enableWAL, err)
 			}
 			if !reflect.DeepEqual(rebuilt.LiveTree, rep1.LiveTree) || !reflect.DeepEqual(rebuilt.Ledger, rep1.Ledger) || !reflect.DeepEqual(rebuilt.Portfolio, rep1.Portfolio) {
 				t.Fatalf("Status replay diverged from RunWithOptions (wal=%v)", enableWAL)
 			}
-			why, err := Why(t.Context(), dir, "leaf")
+			why, err := tatrix.Why(t.Context(), dir, "leaf")
 			if err != nil {
 				t.Fatalf("Why(wal=%v): %v", enableWAL, err)
 			}
-			paused, err := Pause(t.Context(), dir, "operator_check")
+			paused, err := tatrix.Pause(t.Context(), dir, "operator_check")
 			if err != nil || !paused.Paused {
 				t.Fatalf("Pause(wal=%v): paused=%v err=%v", enableWAL, paused.Paused, err)
 			}
-			resumed, err := Resume(t.Context(), dir, trial, RunOptions{SortBy: "realized", SortDesc: true, AutoAdoptWins: true, Now: fixedNow})
+			resumed, err := tatrix.Resume(t.Context(), dir, trial, tatrix.RunOptions{SortBy: "realized", SortDesc: true, AutoAdoptWins: true, Now: fixedNow})
 			if err != nil || resumed.Paused {
 				t.Fatalf("Resume(wal=%v): paused=%v err=%v", enableWAL, resumed.Paused, err)
 			}
-			rolledRep, err := Rollback(t.Context(), dir, "child", "parity_rollback", RunOptions{SortBy: "realized", SortDesc: true, Now: fixedNow})
+			rolledRep, err := tatrix.Rollback(t.Context(), dir, "child", "parity_rollback", tatrix.RunOptions{SortBy: "realized", SortDesc: true, Now: fixedNow})
 			if err != nil {
 				t.Fatalf("Rollback(wal=%v): %v", enableWAL, err)
 			}
-			idx, err := NewCASStore(dir).LoadOrInit("")
+			idx, err := tatrix.NewCASStore(dir).LoadOrInit("")
 			if err != nil {
 				t.Fatalf("LoadOrInit after rollback(wal=%v): %v", enableWAL, err)
 			}
@@ -408,7 +440,7 @@ func TestStagingConflictingWritersSingleWinner(t *testing.T) {
 	defer func() { _ = ws.Close() }()
 
 	host, err := NewCASStoreWithConfig(dir, CASStoreConfig{
-		Backend: StagingBackendInjected,
+		Backend: tatrix.StagingBackendInjected,
 		Store:   ws,
 		Owner:   "host-init",
 	})
@@ -427,7 +459,7 @@ func TestStagingConflictingWritersSingleWinner(t *testing.T) {
 	// race the commits only once every object has been written.
 	var staged atomic.Int32
 	allStaged := make(chan struct{})
-	beforeCommit := func(StagingIndex, *CandidatePin) error {
+	beforeCommit := func(tatrix.StagingIndex, *tatrix.CandidatePin) error {
 		if staged.Add(1) == writers {
 			close(allStaged)
 		}
@@ -449,7 +481,7 @@ func TestStagingConflictingWritersSingleWinner(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			w, wErr := NewCASStoreWithConfig(dir, CASStoreConfig{
-				Backend:           StagingBackendInjected,
+				Backend:           tatrix.StagingBackendInjected,
 				Store:             ws,
 				Owner:             fmt.Sprintf("racer-%d", i),
 				BeforeIndexCommit: beforeCommit,
@@ -461,7 +493,7 @@ func TestStagingConflictingWritersSingleWinner(t *testing.T) {
 			<-start
 			_, _, err := w.PinCandidateCAS(
 				baseIdx.Version,
-				Node{ID: fmt.Sprintf("cand-%d", i), Features: []string{fmt.Sprintf("f-%d", i)}},
+				tatrix.Node{ID: fmt.Sprintf("cand-%d", i), Features: []string{fmt.Sprintf("f-%d", i)}},
 				"",
 				fmt.Sprintf("cand-%d", i),
 				nil,
@@ -470,7 +502,7 @@ func TestStagingConflictingWritersSingleWinner(t *testing.T) {
 				winners.Add(1)
 				return
 			}
-			if errors.Is(err, ErrCASConflict) || errors.Is(err, ErrStagingFenced) {
+			if errors.Is(err, tatrix.ErrCASConflict) || errors.Is(err, tatrix.ErrStagingFenced) {
 				conflicts.Add(1)
 				return
 			}
@@ -533,7 +565,7 @@ func TestStagingConflictingWritersSingleWinner(t *testing.T) {
 		go func() {
 			defer adoptWG.Done()
 			w, wErr := NewCASStoreWithConfig(dir, CASStoreConfig{
-				Backend: StagingBackendInjected,
+				Backend: tatrix.StagingBackendInjected,
 				Store:   ws,
 				Owner:   fmt.Sprintf("adopter-%d", i),
 			})
@@ -547,7 +579,7 @@ func TestStagingConflictingWritersSingleWinner(t *testing.T) {
 				adoptWinners.Add(1)
 				return
 			}
-			if errors.Is(err, ErrCASConflict) || errors.Is(err, ErrStagingFenced) {
+			if errors.Is(err, tatrix.ErrCASConflict) || errors.Is(err, tatrix.ErrStagingFenced) {
 				adoptConflicts.Add(1)
 				return
 			}
@@ -564,7 +596,7 @@ func TestStagingConflictingWritersSingleWinner(t *testing.T) {
 		t.Fatalf("AdoptCAS race: winners=%d conflicts=%d, want 1 and 3", adoptWinners.Load(), adoptConflicts.Load())
 	}
 
-	// Also verify host-injected cas.Store is NEVER closed by CASStore.Close().
+	// Also verify host-injected cas.Store is NEVER closed by Store.Close().
 	if err := host.Close(); err != nil {
 		t.Fatalf("host.Close: %v", err)
 	}
@@ -599,7 +631,7 @@ func TestStagingStaleLeaseRejection(t *testing.T) {
 	spy := &faultInjectCASStore{inner: ws}
 
 	writerA, err := NewCASStoreWithConfig(dir, CASStoreConfig{
-		Backend:     StagingBackendInjected,
+		Backend:     tatrix.StagingBackendInjected,
 		Store:       spy,
 		Owner:       "writer-a",
 		LeaseTTL:    10 * time.Second,
@@ -611,7 +643,7 @@ func TestStagingStaleLeaseRejection(t *testing.T) {
 	}
 
 	// StrictLease must reject writes before AcquireIndexLease.
-	if _, err := writerA.LoadOrInit("ctrl-lease"); !errors.Is(err, ErrStagingInvalidLease) || !errors.Is(err, checkpoint.ErrInvalidLease) {
+	if _, err := writerA.LoadOrInit("ctrl-lease"); !errors.Is(err, tatrix.ErrStagingInvalidLease) || !errors.Is(err, checkpoint.ErrInvalidLease) {
 		t.Fatalf("expected ErrStagingInvalidLease without lease in StrictLease mode, got %v", err)
 	}
 
@@ -623,14 +655,14 @@ func TestStagingStaleLeaseRejection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadOrInit(A): %v", err)
 	}
-	idx, pinA, err := writerA.PinCandidateCAS(idx.Version, Node{ID: "n1", Features: []string{"f1"}}, "", "c1", nil)
+	idx, pinA, err := writerA.PinCandidateCAS(idx.Version, tatrix.Node{ID: "n1", Features: []string{"f1"}}, "", "c1", nil)
 	if err != nil {
 		t.Fatalf("PinCandidateCAS(A): %v", err)
 	}
 
 	// Writer B acquires newer epoch, fencing writer A.
 	writerB, err := NewCASStoreWithConfig(dir, CASStoreConfig{
-		Backend:     StagingBackendInjected,
+		Backend:     tatrix.StagingBackendInjected,
 		Store:       spy,
 		Owner:       "writer-b",
 		LeaseTTL:    10 * time.Second,
@@ -649,16 +681,16 @@ func TestStagingStaleLeaseRejection(t *testing.T) {
 	}
 
 	// Stale writer A must be fenced on Pin, Adopt, and Rollback.
-	_, _, pinErr := writerA.PinCandidateCAS(idx.Version, Node{ID: "stale-pin", Features: []string{"fs"}}, "", "cs", nil)
-	if !errors.Is(pinErr, ErrStagingFenced) || !errors.Is(pinErr, checkpoint.ErrFenced) {
+	_, _, pinErr := writerA.PinCandidateCAS(idx.Version, tatrix.Node{ID: "stale-pin", Features: []string{"fs"}}, "", "cs", nil)
+	if !errors.Is(pinErr, tatrix.ErrStagingFenced) || !errors.Is(pinErr, checkpoint.ErrFenced) {
 		t.Fatalf("expected ErrStagingFenced on stale Pin, got %v", pinErr)
 	}
 	_, _, adoptErr := writerA.AdoptCAS(idx.Version, pinA.PinDigest)
-	if !errors.Is(adoptErr, ErrStagingFenced) || !errors.Is(adoptErr, checkpoint.ErrFenced) {
+	if !errors.Is(adoptErr, tatrix.ErrStagingFenced) || !errors.Is(adoptErr, checkpoint.ErrFenced) {
 		t.Fatalf("expected ErrStagingFenced on stale Adopt, got %v", adoptErr)
 	}
 	_, _, _, rbErr := writerA.RollbackCAS(idx.Version, pinA.PinDigest, "stale_rb", nil)
-	if !errors.Is(rbErr, ErrStagingFenced) || !errors.Is(rbErr, checkpoint.ErrFenced) {
+	if !errors.Is(rbErr, tatrix.ErrStagingFenced) || !errors.Is(rbErr, checkpoint.ErrFenced) {
 		t.Fatalf("expected ErrStagingFenced on stale Rollback, got %v", rbErr)
 	}
 
@@ -679,7 +711,7 @@ func TestStagingStaleLeaseRejection(t *testing.T) {
 	defer func() { _ = wsReopened.Close() }()
 
 	staleReopen, err := NewCASStoreWithConfig(dir, CASStoreConfig{
-		Backend:     StagingBackendInjected,
+		Backend:     tatrix.StagingBackendInjected,
 		Store:       wsReopened,
 		Clock:       clock,
 		StrictLease: true,
@@ -695,14 +727,14 @@ func TestStagingStaleLeaseRejection(t *testing.T) {
 	if !reflect.DeepEqual(loadedAfterReopen, idx) {
 		t.Fatalf("reopened index mismatch: got %+v want %+v", loadedAfterReopen, idx)
 	}
-	if _, _, err := staleReopen.PinCandidateCAS(idx.Version, Node{ID: "after-reopen"}, "", "ar", nil); !errors.Is(err, ErrStagingFenced) {
+	if _, _, err := staleReopen.PinCandidateCAS(idx.Version, tatrix.Node{ID: "after-reopen"}, "", "ar", nil); !errors.Is(err, tatrix.ErrStagingFenced) {
 		t.Fatalf("expected ErrStagingFenced after WAL reopen for stale leaseA, got %v", err)
 	}
 
 	// Advance fake clock past leaseB's TTL: writerB's lease must fail with ErrStagingLeaseExpired.
 	advance(11 * time.Second)
 	expiredWriter, err := NewCASStoreWithConfig(dir, CASStoreConfig{
-		Backend:     StagingBackendInjected,
+		Backend:     tatrix.StagingBackendInjected,
 		Store:       wsReopened,
 		Clock:       clock,
 		StrictLease: true,
@@ -711,8 +743,8 @@ func TestStagingStaleLeaseRejection(t *testing.T) {
 		t.Fatalf("NewCASStoreWithConfig(expired): %v", err)
 	}
 	expiredWriter.SetIndexLease(leaseB)
-	_, _, expErr := expiredWriter.PinCandidateCAS(idx.Version, Node{ID: "after-expiry"}, "", "ae", nil)
-	if !errors.Is(expErr, ErrStagingLeaseExpired) || !errors.Is(expErr, checkpoint.ErrExpiredLease) {
+	_, _, expErr := expiredWriter.PinCandidateCAS(idx.Version, tatrix.Node{ID: "after-expiry"}, "", "ae", nil)
+	if !errors.Is(expErr, tatrix.ErrStagingLeaseExpired) || !errors.Is(expErr, checkpoint.ErrExpiredLease) {
 		t.Fatalf("expected ErrStagingLeaseExpired after TTL expiry, got %v", expErr)
 	}
 
@@ -732,7 +764,7 @@ func TestStagingStaleLeaseRejection(t *testing.T) {
 		}
 	}
 	if spy.closeCalled.Load() {
-		t.Fatalf("CASStore must never close injected cas.Store")
+		t.Fatalf("Store must never close injected cas.Store")
 	}
 }
 
@@ -748,7 +780,7 @@ func TestStagingCrashBetweenObjectWriteAndIndexCASOrphanRecovery(t *testing.T) {
 	var observedWrittenPin string
 
 	st, err := OpenWALCASStore(dir, func(cfg *CASStoreConfig) {
-		cfg.BeforeIndexCommit = func(idx StagingIndex, writtenPin *CandidatePin) error {
+		cfg.BeforeIndexCommit = func(idx tatrix.StagingIndex, writtenPin *tatrix.CandidatePin) error {
 			if !crashNext.Load() {
 				return nil
 			}
@@ -757,7 +789,7 @@ func TestStagingCrashBetweenObjectWriteAndIndexCASOrphanRecovery(t *testing.T) {
 				return errors.New("expected non-nil writtenPin before index commit")
 			}
 			// Assert immutable object already exists and passes verification on disk BEFORE CAS!
-			if _, err := verifyPinObjectOnDisk(filepath.Join(dir, "cas"), *writtenPin); err != nil {
+			if _, err := tatrix.VerifyPinObjectOnDisk(filepath.Join(dir, "cas"), *writtenPin); err != nil {
 				return fmt.Errorf("object not written/verified before index CAS: %w", err)
 			}
 			observedWrittenPin = writtenPin.PinDigest
@@ -773,14 +805,14 @@ func TestStagingCrashBetweenObjectWriteAndIndexCASOrphanRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadOrInit: %v", err)
 	}
-	idx, committedPin, err := st.PinCandidateCAS(idx.Version, Node{ID: "committed", Features: []string{"ok"}}, "", "ok-v1", nil)
+	idx, committedPin, err := st.PinCandidateCAS(idx.Version, tatrix.Node{ID: "committed", Features: []string{"ok"}}, "", "ok-v1", nil)
 	if err != nil {
 		t.Fatalf("PinCandidateCAS(committed): %v", err)
 	}
 
 	// Arm crash between immutable object write and index CAS.
 	crashNext.Store(true)
-	_, _, err = st.PinCandidateCAS(idx.Version, Node{ID: "orphaned", Features: []string{"orph"}}, "", "orph-v1", nil)
+	_, _, err = st.PinCandidateCAS(idx.Version, tatrix.Node{ID: "orphaned", Features: []string{"orph"}}, "", "orph-v1", nil)
 	if !errors.Is(err, crashErr) {
 		t.Fatalf("expected crashErr, got %v", err)
 	}
@@ -827,10 +859,10 @@ func TestStagingCrashBetweenObjectWriteAndIndexCASOrphanRecovery(t *testing.T) {
 
 	// Crash again, do NOT sweep, and verify idempotent retry reuses the verified immutable object.
 	crashNext.Store(true)
-	if _, _, err := st.PinCandidateCAS(afterCrash.Version, Node{ID: "retry-node", Features: []string{"r"}}, "", "r-v1", nil); !errors.Is(err, crashErr) {
+	if _, _, err := st.PinCandidateCAS(afterCrash.Version, tatrix.Node{ID: "retry-node", Features: []string{"r"}}, "", "r-v1", nil); !errors.Is(err, crashErr) {
 		t.Fatalf("expected second crashErr, got %v", err)
 	}
-	retriedIdx, retriedPin, err := st.PinCandidateCAS(afterCrash.Version, Node{ID: "retry-node", Features: []string{"r"}}, "", "r-v1", nil)
+	retriedIdx, retriedPin, err := st.PinCandidateCAS(afterCrash.Version, tatrix.Node{ID: "retry-node", Features: []string{"r"}}, "", "r-v1", nil)
 	if err != nil {
 		t.Fatalf("idempotent retry after crash failed: %v", err)
 	}
@@ -842,13 +874,13 @@ func TestStagingCrashBetweenObjectWriteAndIndexCASOrphanRecovery(t *testing.T) {
 	tamperPath := filepath.Join(dir, "cas", retriedPin.PinDigest+".json")
 	tampered := retriedPin
 	tampered.Candidate = "tampered-candidate"
-	if err := save(tamperPath, tampered); err != nil {
+	if err := tatrix.SaveJSON(tamperPath, tampered); err != nil {
 		t.Fatalf("save tampered object: %v", err)
 	}
-	if _, _, err := st.AdoptCAS(retriedIdx.Version, retriedPin.PinDigest); !errors.Is(err, ErrCorruptPinObject) {
+	if _, _, err := st.AdoptCAS(retriedIdx.Version, retriedPin.PinDigest); !errors.Is(err, tatrix.ErrCorruptPinObject) {
 		t.Fatalf("expected ErrCorruptPinObject on tampered pin adopt, got %v", err)
 	}
-	if _, err := st.VerifyAllObjects(t.Context()); !errors.Is(err, ErrCorruptPinObject) {
+	if _, err := st.VerifyAllObjects(t.Context()); !errors.Is(err, tatrix.ErrCorruptPinObject) {
 		t.Fatalf("expected ErrCorruptPinObject from VerifyAllObjects, got %v", err)
 	}
 }
@@ -856,12 +888,9 @@ func TestStagingCrashBetweenObjectWriteAndIndexCASOrphanRecovery(t *testing.T) {
 // TestStagingInterruptedResponseReconciliation exercises:
 // (A) Commit succeeded before response timeout -> automatic read-back reconciliation;
 // (B) Commit succeeded with auto-reconcile disabled -> durable hold, refusal of fallback/export/mutations,
-//
-//	and ReconcilePendingWrite after reopen;
-//
+//     and ReconcilePendingWrite after reopen;
 // (C) Timeout BEFORE commit -> ReconcilePendingWrite holds (never treated as absence), refuses fallback,
-//
-//	and FenceAndResolvePendingWrite fences the interrupted epoch and commits cleanly.
+//     and FenceAndResolvePendingWrite fences the interrupted epoch and commits cleanly.
 func TestStagingInterruptedResponseReconciliation(t *testing.T) {
 	t.Run("auto_readback_after_committed_timeout", func(t *testing.T) {
 		dir := t.TempDir()
@@ -873,7 +902,7 @@ func TestStagingInterruptedResponseReconciliation(t *testing.T) {
 		faulty := &faultInjectCASStore{inner: ws}
 
 		st, err := NewCASStoreWithConfig(dir, CASStoreConfig{
-			Backend: StagingBackendInjected,
+			Backend: tatrix.StagingBackendInjected,
 			Store:   faulty,
 		})
 		if err != nil {
@@ -886,7 +915,7 @@ func TestStagingInterruptedResponseReconciliation(t *testing.T) {
 
 		// Commit succeeds on WAL, then returns DeadlineExceeded; auto read-back must reconcile cleanly.
 		faulty.setFault(faultAfterCommit, context.DeadlineExceeded)
-		idx2, pin, err := st.PinCandidateCAS(idx.Version, Node{ID: "auto-rec", Features: []string{"a"}}, "", "a-v1", nil)
+		idx2, pin, err := st.PinCandidateCAS(idx.Version, tatrix.Node{ID: "auto-rec", Features: []string{"a"}}, "", "a-v1", nil)
 		if err != nil {
 			t.Fatalf("expected automatic read-back reconciliation, got error: %v", err)
 		}
@@ -902,7 +931,7 @@ func TestStagingInterruptedResponseReconciliation(t *testing.T) {
 	t.Run("held_ambiguous_committed_then_reconcile_after_reopen", func(t *testing.T) {
 		dir := t.TempDir()
 		// Seed a stale file-mode index.json to prove we NEVER fall back to a stale file after ambiguous write.
-		staleFileStore := NewCASStore(dir)
+		staleFileStore := tatrix.NewCASStore(dir)
 		staleIdx, err := staleFileStore.LoadOrInit("ctrl-held")
 		if err != nil {
 			t.Fatal(err)
@@ -919,7 +948,7 @@ func TestStagingInterruptedResponseReconciliation(t *testing.T) {
 		faulty := &faultInjectCASStore{inner: ws}
 
 		st, err := NewCASStoreWithConfig(dir, CASStoreConfig{
-			Backend:              StagingBackendInjected,
+			Backend:              tatrix.StagingBackendInjected,
 			Store:                faulty,
 			DisableAutoReconcile: true,
 		})
@@ -927,15 +956,15 @@ func TestStagingInterruptedResponseReconciliation(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Advance to v2 cleanly while stale file index.json stays at v1.
-		idx2, _, err := st.PinCandidateCAS(staleIdx.Version, Node{ID: "n2", Features: []string{"f2"}}, "", "c2", nil)
+		idx2, _, err := st.PinCandidateCAS(staleIdx.Version, tatrix.Node{ID: "n2", Features: []string{"f2"}}, "", "c2", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 
 		// Commit v3 lands on WAL, then response drops with auto-reconcile disabled -> durable hold!
 		faulty.setFault(faultAfterCommit, context.DeadlineExceeded)
-		_, _, err = st.PinCandidateCAS(idx2.Version, Node{ID: "n3", Features: []string{"f3"}}, "", "c3", nil)
-		if !errors.Is(err, ErrStagingUncertainCommit) || !errors.Is(err, checkpoint.ErrUncertainCommit) {
+		_, _, err = st.PinCandidateCAS(idx2.Version, tatrix.Node{ID: "n3", Features: []string{"f3"}}, "", "c3", nil)
+		if !errors.Is(err, tatrix.ErrStagingUncertainCommit) || !errors.Is(err, checkpoint.ErrUncertainCommit) {
 			t.Fatalf("expected ErrStagingUncertainCommit, got %v", err)
 		}
 		pending, err := st.HasPendingAmbiguousWrite()
@@ -944,7 +973,7 @@ func TestStagingInterruptedResponseReconciliation(t *testing.T) {
 		}
 
 		// Inspect pending_ambiguous.json: must NEVER contain any raw lease token!
-		rawPending, err := os.ReadFile(filepath.Join(dir, "cas", stagingPendingWriteFile))
+		rawPending, err := os.ReadFile(filepath.Join(dir, "cas", tatrix.StagingPendingWriteFile))
 		if err != nil {
 			t.Fatalf("read pending_ambiguous.json: %v", err)
 		}
@@ -955,29 +984,29 @@ func TestStagingInterruptedResponseReconciliation(t *testing.T) {
 		}
 
 		// Every normal read/write/sweep/export — AND forced file-mode fallback — MUST refuse with ErrAmbiguousWritePending!
-		if _, err := st.LoadOrInit("ctrl-held"); !errors.Is(err, ErrAmbiguousWritePending) {
+		if _, err := st.LoadOrInit("ctrl-held"); !errors.Is(err, tatrix.ErrAmbiguousWritePending) {
 			t.Fatalf("LoadOrInit must refuse while pending: %v", err)
 		}
-		if _, _, err := st.PinCandidateCAS(idx2.Version, Node{ID: "n4"}, "", "c4", nil); !errors.Is(err, ErrAmbiguousWritePending) {
+		if _, _, err := st.PinCandidateCAS(idx2.Version, tatrix.Node{ID: "n4"}, "", "c4", nil); !errors.Is(err, tatrix.ErrAmbiguousWritePending) {
 			t.Fatalf("PinCandidateCAS must refuse while pending: %v", err)
 		}
-		if _, err := st.RecoverOrphanObjects(t.Context()); !errors.Is(err, ErrAmbiguousWritePending) {
+		if _, err := st.RecoverOrphanObjects(t.Context()); !errors.Is(err, tatrix.ErrAmbiguousWritePending) {
 			t.Fatalf("RecoverOrphanObjects must refuse while pending: %v", err)
 		}
-		if _, err := st.VerifyAllObjects(t.Context()); !errors.Is(err, ErrAmbiguousWritePending) {
+		if _, err := st.VerifyAllObjects(t.Context()); !errors.Is(err, tatrix.ErrAmbiguousWritePending) {
 			t.Fatalf("VerifyAllObjects must refuse while pending: %v", err)
 		}
-		if _, err := st.ExportToFileMode(t.Context()); !errors.Is(err, ErrAmbiguousWritePending) {
+		if _, err := st.ExportToFileMode(t.Context()); !errors.Is(err, tatrix.ErrAmbiguousWritePending) {
 			t.Fatalf("ExportToFileMode must refuse while pending: %v", err)
 		}
-		forcedFile, err := NewCASStoreWithConfig(dir, CASStoreConfig{Backend: StagingBackendFile})
+		forcedFile, err := NewCASStoreWithConfig(dir, CASStoreConfig{Backend: tatrix.StagingBackendFile})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := forcedFile.LoadOrInit("ctrl-held"); !errors.Is(err, ErrAmbiguousWritePending) {
+		if _, err := forcedFile.LoadOrInit("ctrl-held"); !errors.Is(err, tatrix.ErrAmbiguousWritePending) {
 			t.Fatalf("forced file-mode LoadOrInit must NEVER fall back to stale index.json while pending: %v", err)
 		}
-		if _, err := forcedFile.VerifyAllObjects(t.Context()); !errors.Is(err, ErrAmbiguousWritePending) {
+		if _, err := forcedFile.VerifyAllObjects(t.Context()); !errors.Is(err, tatrix.ErrAmbiguousWritePending) {
 			t.Fatalf("forced file-mode VerifyAllObjects must refuse while pending: %v", err)
 		}
 
@@ -985,7 +1014,7 @@ func TestStagingInterruptedResponseReconciliation(t *testing.T) {
 		if err := ws.Close(); err != nil {
 			t.Fatal(err)
 		}
-		reopened := NewCASStore(dir)
+		reopened := WrapCASStore(tatrix.NewCASStore(dir))
 		confirmedIdx, res, err := reopened.ReconcilePendingWrite(t.Context())
 		if err != nil {
 			t.Fatalf("ReconcilePendingWrite after reopen: %v", err)
@@ -1001,7 +1030,7 @@ func TestStagingInterruptedResponseReconciliation(t *testing.T) {
 			t.Fatalf("hold should be cleared after reconciliation: pending=%v err=%v", pending, err)
 		}
 		// Subsequent operations work cleanly.
-		idx4, _, err := reopened.PinCandidateCAS(confirmedIdx.Version, Node{ID: "n4", Features: []string{"f4"}}, "", "c4", nil)
+		idx4, _, err := reopened.PinCandidateCAS(confirmedIdx.Version, tatrix.Node{ID: "n4", Features: []string{"f4"}}, "", "c4", nil)
 		if err != nil || idx4.Version != 4 {
 			t.Fatalf("post-reconcile pin failed: ver=%d err=%v", idx4.Version, err)
 		}
@@ -1017,7 +1046,7 @@ func TestStagingInterruptedResponseReconciliation(t *testing.T) {
 		faulty := &faultInjectCASStore{inner: ws}
 
 		writerA, err := NewCASStoreWithConfig(dir, CASStoreConfig{
-			Backend:     StagingBackendInjected,
+			Backend:     tatrix.StagingBackendInjected,
 			Store:       faulty,
 			Owner:       "writer-a",
 			StrictLease: true,
@@ -1035,14 +1064,14 @@ func TestStagingInterruptedResponseReconciliation(t *testing.T) {
 
 		// Timeout BEFORE commit reaches WAL.
 		faulty.setFault(faultBeforeCommit, context.DeadlineExceeded)
-		_, _, err = writerA.PinCandidateCAS(idx.Version, Node{ID: "delayed", Features: []string{"d"}}, "", "d-v1", nil)
-		if !errors.Is(err, ErrStagingUncertainCommit) {
+		_, _, err = writerA.PinCandidateCAS(idx.Version, tatrix.Node{ID: "delayed", Features: []string{"d"}}, "", "d-v1", nil)
+		if !errors.Is(err, tatrix.ErrStagingUncertainCommit) {
 			t.Fatalf("expected ErrStagingUncertainCommit, got %v", err)
 		}
 
 		// Pure read-back ReconcilePendingWrite MUST hold (never treat as absence) and keep pending marker.
 		_, recRes, recErr := writerA.ReconcilePendingWrite(t.Context())
-		if !errors.Is(recErr, ErrStagingUncertainCommit) || errors.Is(recErr, checkpoint.ErrMissing) {
+		if !errors.Is(recErr, tatrix.ErrStagingUncertainCommit) || errors.Is(recErr, checkpoint.ErrMissing) {
 			t.Fatalf("expected ErrStagingUncertainCommit (never ErrMissing), got %v", recErr)
 		}
 		if recRes.Observed == nil || recRes.Observed.Version != 1 {
@@ -1065,7 +1094,7 @@ func TestStagingInterruptedResponseReconciliation(t *testing.T) {
 			t.Fatalf("expected pending hold cleared after FenceAndResolvePendingWrite")
 		}
 		// WriterA's old pre-timeout lease must now be FENCED!
-		if _, _, err := writerA.PinCandidateCAS(resolvedIdx.Version, Node{ID: "stale-after-fence"}, "", "s", nil); !errors.Is(err, ErrStagingFenced) {
+		if _, _, err := writerA.PinCandidateCAS(resolvedIdx.Version, tatrix.Node{ID: "stale-after-fence"}, "", "s", nil); !errors.Is(err, tatrix.ErrStagingFenced) {
 			t.Fatalf("expected timed-out writerA's old lease to be fenced, got %v", err)
 		}
 	})
@@ -1079,12 +1108,12 @@ func TestStagingReversibleMigrationAndAmbiguousFallbackRefusal(t *testing.T) {
 	dir := t.TempDir()
 
 	// 1. Start in file mode and build v1..v4.
-	fileStore := NewCASStore(dir)
+	fileStore := tatrix.NewCASStore(dir)
 	idx, err := fileStore.LoadOrInit("ctrl-mig")
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx, p1, err := fileStore.PinCandidateCAS(idx.Version, Node{ID: "n1", Features: []string{"f1"}}, "", "c1", nil)
+	idx, p1, err := fileStore.PinCandidateCAS(idx.Version, tatrix.Node{ID: "n1", Features: []string{"f1"}}, "", "c1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1092,7 +1121,7 @@ func TestStagingReversibleMigrationAndAmbiguousFallbackRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx, _, err = fileStore.PinCandidateCAS(idx.Version, Node{ID: "n2", Features: []string{"f2"}}, p1.PinDigest, "c2", nil)
+	idx, _, err = fileStore.PinCandidateCAS(idx.Version, tatrix.Node{ID: "n2", Features: []string{"f2"}}, p1.PinDigest, "c2", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1109,7 +1138,7 @@ func TestStagingReversibleMigrationAndAmbiguousFallbackRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnableWALStagingBackend: %v", err)
 	}
-	if migToWAL.FromBackend != StagingBackendFile || migToWAL.ToBackend != StagingBackendWAL {
+	if migToWAL.FromBackend != tatrix.StagingBackendFile || migToWAL.ToBackend != tatrix.StagingBackendWAL {
 		t.Fatalf("unexpected migration report: %+v", migToWAL)
 	}
 	if migToWAL.Audit.IndexDigest != fileAuditV4.IndexDigest || migToWAL.Audit.PinCount != fileAuditV4.PinCount {
@@ -1120,7 +1149,7 @@ func TestStagingReversibleMigrationAndAmbiguousFallbackRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("idempotent EnableWALStagingBackend failed: %v", err)
 	}
-	if idempRep.FromBackend != StagingBackendWAL || idempRep.ToBackend != StagingBackendWAL || idempRep.Audit.IndexDigest != fileAuditV4.IndexDigest {
+	if idempRep.FromBackend != tatrix.StagingBackendWAL || idempRep.ToBackend != tatrix.StagingBackendWAL || idempRep.Audit.IndexDigest != fileAuditV4.IndexDigest {
 		t.Fatalf("unexpected idempotent EnableWALStagingBackend report: %+v", idempRep)
 	}
 
@@ -1131,7 +1160,7 @@ func TestStagingReversibleMigrationAndAmbiguousFallbackRefusal(t *testing.T) {
 	}
 	faulty := &faultInjectCASStore{inner: ws}
 	oldWALWriter, err := NewCASStoreWithConfig(dir, CASStoreConfig{
-		Backend:              StagingBackendInjected,
+		Backend:              tatrix.StagingBackendInjected,
 		Store:                faulty,
 		Owner:                "wal-writer",
 		StrictLease:          true,
@@ -1143,7 +1172,7 @@ func TestStagingReversibleMigrationAndAmbiguousFallbackRefusal(t *testing.T) {
 	if _, err := oldWALWriter.AcquireIndexLease(t.Context(), "wal-writer", 30*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	idx5, p3, err := oldWALWriter.PinCandidateCAS(4, Node{ID: "n3", Features: []string{"f3"}}, p1.PinDigest, "c3", nil)
+	idx5, p3, err := oldWALWriter.PinCandidateCAS(4, tatrix.Node{ID: "n3", Features: []string{"f3"}}, p1.PinDigest, "c3", nil)
 	if err != nil {
 		t.Fatalf("WAL pin v5: %v", err)
 	}
@@ -1160,24 +1189,24 @@ func TestStagingReversibleMigrationAndAmbiguousFallbackRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var staleOnDisk StagingIndex
+	var staleOnDisk tatrix.StagingIndex
 	if err := json.Unmarshal(rawStale, &staleOnDisk); err != nil || staleOnDisk.Version != 4 {
 		t.Fatalf("expected stale v4 index.json on disk, got v%d err=%v", staleOnDisk.Version, err)
 	}
 
 	// 4. Inject an ambiguous write v6 -> v7 (committed on WAL, lost response) and verify ExportToFileMode REFUSES!
 	faulty.setFault(faultAfterCommit, context.DeadlineExceeded)
-	if _, _, err := oldWALWriter.PinCandidateCAS(idx6.Version, Node{ID: "n4", Features: []string{"f4"}}, p3.PinDigest, "c4", nil); !errors.Is(err, ErrStagingUncertainCommit) {
+	if _, _, err := oldWALWriter.PinCandidateCAS(idx6.Version, tatrix.Node{ID: "n4", Features: []string{"f4"}}, p3.PinDigest, "c4", nil); !errors.Is(err, tatrix.ErrStagingUncertainCommit) {
 		t.Fatalf("expected ErrStagingUncertainCommit, got %v", err)
 	}
-	if _, err := oldWALWriter.ExportToFileMode(t.Context()); !errors.Is(err, ErrAmbiguousWritePending) {
+	if _, err := oldWALWriter.ExportToFileMode(t.Context()); !errors.Is(err, tatrix.ErrAmbiguousWritePending) {
 		t.Fatalf("ExportToFileMode must refuse while ambiguous write pending, got %v", err)
 	}
-	if _, err := ExportStagingToFileMode(t.Context(), dir); !errors.Is(err, ErrAmbiguousWritePending) {
+	if _, err := ExportStagingToFileMode(t.Context(), dir); !errors.Is(err, tatrix.ErrAmbiguousWritePending) {
 		t.Fatalf("ExportStagingToFileMode must refuse while ambiguous write pending, got %v", err)
 	}
 	// Backend marker must still be WAL and stale index.json must still be untouched at v4.
-	if b, err := NewCASStore(dir).Backend(); err != nil || b != StagingBackendWAL {
+	if b, err := tatrix.NewCASStore(dir).Backend(); err != nil || b != tatrix.StagingBackendWAL {
 		t.Fatalf("backend marker must remain WAL after refused export: backend=%q err=%v", b, err)
 	}
 
@@ -1188,7 +1217,7 @@ func TestStagingReversibleMigrationAndAmbiguousFallbackRefusal(t *testing.T) {
 	}
 
 	exporter, err := NewCASStoreWithConfig(dir, CASStoreConfig{
-		Backend: StagingBackendInjected,
+		Backend: tatrix.StagingBackendInjected,
 		Store:   faulty,
 	})
 	if err != nil {
@@ -1198,21 +1227,21 @@ func TestStagingReversibleMigrationAndAmbiguousFallbackRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExportToFileMode: %v", err)
 	}
-	if exportRep.ToBackend != StagingBackendFile || exportRep.Audit.Version != 7 || exportRep.Audit.PinCount != len(idx7.Pins) {
+	if exportRep.ToBackend != tatrix.StagingBackendFile || exportRep.Audit.Version != 7 || exportRep.Audit.PinCount != len(idx7.Pins) {
 		t.Fatalf("unexpected export report: %+v", exportRep)
 	}
 
 	// 6. Export quiescing must have fenced oldWALWriter!
-	if _, _, err := oldWALWriter.PinCandidateCAS(idx7.Version, Node{ID: "after-export"}, p3.PinDigest, "ae", nil); !errors.Is(err, ErrStagingFenced) {
+	if _, _, err := oldWALWriter.PinCandidateCAS(idx7.Version, tatrix.Node{ID: "after-export"}, p3.PinDigest, "ae", nil); !errors.Is(err, tatrix.ErrStagingFenced) {
 		t.Fatalf("expected oldWALWriter to be fenced by ExportToFileMode quiesce, got %v", err)
 	}
 	if err := ws.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	// 7. Auto-detected NewCASStore(dir) now operates in file mode at v7 and advances cleanly to v8.
-	reverted := NewCASStore(dir)
-	if b, err := reverted.Backend(); err != nil || b != StagingBackendFile {
+	// 7. Auto-detected tatrix.NewCASStore(dir) now operates in file mode at v7 and advances cleanly to v8.
+	reverted := tatrix.NewCASStore(dir)
+	if b, err := reverted.Backend(); err != nil || b != tatrix.StagingBackendFile {
 		t.Fatalf("expected file backend after export, got %q err=%v", b, err)
 	}
 	loadedFile, err := reverted.LoadOrInit("ctrl-mig")
@@ -1222,7 +1251,7 @@ func TestStagingReversibleMigrationAndAmbiguousFallbackRefusal(t *testing.T) {
 	if !reflect.DeepEqual(loadedFile, idx7) {
 		t.Fatalf("exported file StagingIndex mismatch:\nfile=%+v\nwal =%+v", loadedFile, idx7)
 	}
-	idx8, _, err := reverted.PinCandidateCAS(loadedFile.Version, Node{ID: "n5", Features: []string{"f5"}}, p3.PinDigest, "c5", nil)
+	idx8, _, err := reverted.PinCandidateCAS(loadedFile.Version, tatrix.Node{ID: "n5", Features: []string{"f5"}}, p3.PinDigest, "c5", nil)
 	if err != nil || idx8.Version != 8 {
 		t.Fatalf("advance in file mode after export failed: ver=%d err=%v", idx8.Version, err)
 	}
@@ -1232,19 +1261,19 @@ func TestStagingReversibleMigrationAndAmbiguousFallbackRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-migration file v8 -> WAL failed: %v", err)
 	}
-	if remig.Audit.Version != 8 || remig.ToBackend != StagingBackendWAL {
+	if remig.Audit.Version != 8 || remig.ToBackend != tatrix.StagingBackendWAL {
 		t.Fatalf("unexpected re-migration report: %+v", remig)
 	}
-	finalIdx, err := NewCASStore(dir).LoadOrInit("ctrl-mig")
+	finalIdx, err := tatrix.NewCASStore(dir).LoadOrInit("ctrl-mig")
 	if err != nil || !reflect.DeepEqual(finalIdx, idx8) {
 		t.Fatalf("final WAL index mismatch after re-migration: err=%v", err)
 	}
 
 	// Check EnableWALStagingBackend refuses if WAL is newer than file index.json!
-	if _, _, err := NewCASStore(dir).PinCandidateCAS(8, Node{ID: "n6", Features: []string{"f6"}}, p3.PinDigest, "c6", nil); err != nil {
+	if _, _, err := tatrix.NewCASStore(dir).PinCandidateCAS(8, tatrix.Node{ID: "n6", Features: []string{"f6"}}, p3.PinDigest, "c6", nil); err != nil {
 		t.Fatalf("advance WAL to v9: %v", err)
 	}
-	if _, err := EnableWALStagingBackend(t.Context(), dir); !errors.Is(err, ErrCASConflict) {
+	if _, err := EnableWALStagingBackend(t.Context(), dir); !errors.Is(err, tatrix.ErrCASConflict) {
 		t.Fatalf("expected ErrCASConflict when WAL (v9) is newer than file index.json (v8), got %v", err)
 	}
 }
@@ -1256,16 +1285,16 @@ func TestStagingCampaignLockPreservedInWALMode(t *testing.T) {
 	if _, err := EnableWALStagingBackend(t.Context(), dir); err != nil {
 		t.Fatalf("EnableWALStagingBackend: %v", err)
 	}
-	lk, err := lockDir(dir)
+	lk, err := tatrix.LockDir(dir)
 	if err != nil {
-		t.Fatalf("lockDir: %v", err)
+		t.Fatalf("LockDir: %v", err)
 	}
-	g := Graph{Campaign: "locked-wal", Nodes: []Node{{ID: "root"}}}
-	trial := func(ctx context.Context, req Request) (Result, error) {
+	g := tatrix.Graph{Campaign: "locked-wal", Nodes: []tatrix.Node{{ID: "root"}}}
+	trial := func(ctx context.Context, req tatrix.Request) (tatrix.Result, error) {
 		return win(req.ID), nil
 	}
 	// While campaign lock is held, RunWithOptions must still fail with a lock error.
-	if _, err := RunWithOptions(t.Context(), dir, g, "eval-1", trial); err == nil {
+	if _, err := tatrix.RunWithOptions(t.Context(), dir, g, "eval-1", trial); err == nil {
 		_ = lk.Close()
 		t.Fatalf("expected lockDir failure while campaign lock held under WAL mode, got nil")
 	}
@@ -1273,7 +1302,7 @@ func TestStagingCampaignLockPreservedInWALMode(t *testing.T) {
 		t.Fatalf("unlock: %v", err)
 	}
 	// After lock release, RunWithOptions succeeds cleanly under WAL mode.
-	rep, err := RunWithOptions(t.Context(), dir, g, "eval-1", trial)
+	rep, err := tatrix.RunWithOptions(t.Context(), dir, g, "eval-1", trial)
 	if err != nil {
 		t.Fatalf("RunWithOptions after unlock: %v", err)
 	}
@@ -1287,8 +1316,8 @@ func TestStagingCampaignLockPreservedInWALMode(t *testing.T) {
 // <dir>/cas cleanly in both file and fenced modes without requiring LoadOrInit first.
 func TestStagingFreshDirDirectMutationsFileAndFenced(t *testing.T) {
 	t.Run("file_mode_direct_pin_adopt_rollback", func(t *testing.T) {
-		st := NewCASStore(t.TempDir())
-		idx, pin, err := st.PinCandidateCAS(1, Node{ID: "n1", Features: []string{"f1"}}, "", "c1", nil)
+		st := tatrix.NewCASStore(t.TempDir())
+		idx, pin, err := st.PinCandidateCAS(1, tatrix.Node{ID: "n1", Features: []string{"f1"}}, "", "c1", nil)
 		if err != nil {
 			t.Fatalf("direct file-mode PinCandidateCAS on fresh dir failed: %v", err)
 		}
@@ -1297,10 +1326,10 @@ func TestStagingFreshDirDirectMutationsFileAndFenced(t *testing.T) {
 		}
 
 		// Direct AdoptCAS and RollbackCAS on brand-new dirs must create cas/ and return logical errors, not ENOENT.
-		if _, _, err := NewCASStore(t.TempDir()).AdoptCAS(1, "nonexistent-pin"); err == nil || os.IsNotExist(err) {
+		if _, _, err := tatrix.NewCASStore(t.TempDir()).AdoptCAS(1, "nonexistent-pin"); err == nil || os.IsNotExist(err) {
 			t.Fatalf("direct AdoptCAS on fresh dir: got %v, want unknown candidate pin error (not ENOENT)", err)
 		}
-		if _, _, _, err := NewCASStore(t.TempDir()).RollbackCAS(1, "nonexistent-pin", "r", nil); !errors.Is(err, ErrRollbackFailed) {
+		if _, _, _, err := tatrix.NewCASStore(t.TempDir()).RollbackCAS(1, "nonexistent-pin", "r", nil); !errors.Is(err, tatrix.ErrRollbackFailed) {
 			t.Fatalf("direct RollbackCAS on fresh dir: got %v, want ErrRollbackFailed", err)
 		}
 	})
@@ -1314,7 +1343,7 @@ func TestStagingFreshDirDirectMutationsFileAndFenced(t *testing.T) {
 		defer func() { _ = ws.Close() }()
 
 		st, err := NewCASStoreWithConfig(dir, CASStoreConfig{
-			Backend: StagingBackendInjected,
+			Backend: tatrix.StagingBackendInjected,
 			Store:   ws,
 		})
 		if err != nil {
@@ -1325,13 +1354,13 @@ func TestStagingFreshDirDirectMutationsFileAndFenced(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, _, err := st.AdoptCAS(1, "nonexistent-pin"); err == nil || os.IsNotExist(err) {
-			t.Fatalf("adoptFenced on missing cas dir: got %v, want unknown candidate pin error (not ENOENT)", err)
+			t.Fatalf("adopt on missing cas dir: got %v, want unknown candidate pin error (not ENOENT)", err)
 		}
 		if err := os.RemoveAll(filepath.Join(dir, "cas")); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, _, err := st.RollbackCAS(1, "nonexistent-pin", "r", nil); !errors.Is(err, ErrRollbackFailed) {
-			t.Fatalf("rollbackFenced on missing cas dir: got %v, want ErrRollbackFailed", err)
+		if _, _, _, err := st.RollbackCAS(1, "nonexistent-pin", "r", nil); !errors.Is(err, tatrix.ErrRollbackFailed) {
+			t.Fatalf("rollback on missing cas dir: got %v, want ErrRollbackFailed", err)
 		}
 	})
 }
@@ -1348,7 +1377,7 @@ func TestStagingEnableWALIdempotentAuditsAndReportsWALBackend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("initial EnableWALStagingBackend: %v", err)
 	}
-	if rep1.FromBackend != StagingBackendFile || rep1.ToBackend != StagingBackendWAL {
+	if rep1.FromBackend != tatrix.StagingBackendFile || rep1.ToBackend != tatrix.StagingBackendWAL {
 		t.Fatalf("initial report = %+v, want file -> wal", rep1)
 	}
 
@@ -1357,17 +1386,17 @@ func TestStagingEnableWALIdempotentAuditsAndReportsWALBackend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("empty WAL idempotent EnableWALStagingBackend: %v", err)
 	}
-	if repEmpty.FromBackend != StagingBackendWAL || repEmpty.ToBackend != StagingBackendWAL || repEmpty.Audit.PinCount != 0 {
+	if repEmpty.FromBackend != tatrix.StagingBackendWAL || repEmpty.ToBackend != tatrix.StagingBackendWAL || repEmpty.Audit.PinCount != 0 {
 		t.Fatalf("unexpected empty WAL idempotent report: %+v", repEmpty)
 	}
 
 	// 3. Populate WAL directly (no index.json exists on disk).
-	st := NewCASStore(dir)
+	st := tatrix.NewCASStore(dir)
 	idx, err := st.LoadOrInit("ctrl-wal-only")
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx, pin, err := st.PinCandidateCAS(idx.Version, Node{ID: "wal-node", Features: []string{"w"}}, "", "w-v1", nil)
+	idx, pin, err := st.PinCandidateCAS(idx.Version, tatrix.Node{ID: "wal-node", Features: []string{"w"}}, "", "w-v1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1380,7 +1409,7 @@ func TestStagingEnableWALIdempotentAuditsAndReportsWALBackend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("populated WAL idempotent EnableWALStagingBackend: %v", err)
 	}
-	if rep2.FromBackend != StagingBackendWAL || rep2.ToBackend != StagingBackendWAL {
+	if rep2.FromBackend != tatrix.StagingBackendWAL || rep2.ToBackend != tatrix.StagingBackendWAL {
 		t.Fatalf("rep2 backends = %s -> %s, want wal -> wal", rep2.FromBackend, rep2.ToBackend)
 	}
 	if rep2.Audit.Version != idx.Version || rep2.Audit.PinCount != 2 || rep2.Audit.IndexDigest == "" {
@@ -1390,16 +1419,16 @@ func TestStagingEnableWALIdempotentAuditsAndReportsWALBackend(t *testing.T) {
 	// 5. Corrupting a referenced immutable pin object must cause idempotent EnableWALStagingBackend to fail closed.
 	corrupt := pin
 	corrupt.Candidate = "corrupted-in-place"
-	if err := save(filepath.Join(dir, "cas", pin.PinDigest+".json"), corrupt); err != nil {
+	if err := tatrix.SaveJSON(filepath.Join(dir, "cas", pin.PinDigest+".json"), corrupt); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := EnableWALStagingBackend(t.Context(), dir); !errors.Is(err, ErrCorruptPinObject) {
+	if _, err := EnableWALStagingBackend(t.Context(), dir); !errors.Is(err, tatrix.ErrCorruptPinObject) {
 		t.Fatalf("expected ErrCorruptPinObject from idempotent EnableWALStagingBackend on corrupt object, got %v", err)
 	}
 }
 
 // TestStagingUseAfterCloseReturnsErrStoreClosed verifies that closing an owned
-// WAL CASStore marks it permanently closed (matching StagingBackendInjected /
+// WAL Store marks it permanently closed (matching StagingBackendInjected /
 // checkpoint.ErrStoreClosed) instead of silently reopening a transient WAL,
 // and that custom WALDir is not overridden by backend.json's WALSubdir.
 func TestStagingUseAfterCloseReturnsErrStoreClosed(t *testing.T) {
@@ -1419,7 +1448,7 @@ func TestStagingUseAfterCloseReturnsErrStoreClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadOrInit: %v", err)
 	}
-	if _, _, err := st.PinCandidateCAS(idx.Version, Node{ID: "n1", Features: []string{"f1"}}, "", "c1", nil); err != nil {
+	if _, _, err := st.PinCandidateCAS(idx.Version, tatrix.Node{ID: "n1", Features: []string{"f1"}}, "", "c1", nil); err != nil {
 		t.Fatalf("PinCandidateCAS: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(customWAL, "wal.log")); err != nil {
@@ -1438,7 +1467,7 @@ func TestStagingUseAfterCloseReturnsErrStoreClosed(t *testing.T) {
 	if _, err := st.LoadOrInit("ctrl-close"); !errors.Is(err, checkpoint.ErrStoreClosed) {
 		t.Fatalf("LoadOrInit after Close = %v, want checkpoint.ErrStoreClosed", err)
 	}
-	if _, _, err := st.PinCandidateCAS(2, Node{ID: "n2"}, "", "c2", nil); !errors.Is(err, checkpoint.ErrStoreClosed) {
+	if _, _, err := st.PinCandidateCAS(2, tatrix.Node{ID: "n2"}, "", "c2", nil); !errors.Is(err, checkpoint.ErrStoreClosed) {
 		t.Fatalf("PinCandidateCAS after Close = %v, want checkpoint.ErrStoreClosed", err)
 	}
 	if _, _, err := st.AdoptCAS(2, idx.ControlPin); !errors.Is(err, checkpoint.ErrStoreClosed) {
@@ -1471,14 +1500,14 @@ func TestStagingFileModeVerifySaveErrorsAndPendingHoldErrors(t *testing.T) {
 		}
 		defer func() { _ = ws.Close() }()
 		faulty := &faultInjectCASStore{inner: ws}
-		blockerDir := filepath.Join(dir, "cas", stagingPendingWriteFile)
+		blockerDir := filepath.Join(dir, "cas", tatrix.StagingPendingWriteFile)
 		t.Cleanup(func() { _ = os.RemoveAll(blockerDir) })
 		var armBlocker atomic.Bool
 		st, err := NewCASStoreWithConfig(dir, CASStoreConfig{
-			Backend:              StagingBackendInjected,
+			Backend:              tatrix.StagingBackendInjected,
 			Store:                faulty,
 			DisableAutoReconcile: true,
-			BeforeIndexCommit: func(StagingIndex, *CandidatePin) error {
+			BeforeIndexCommit: func(tatrix.StagingIndex, *tatrix.CandidatePin) error {
 				if !armBlocker.Load() {
 					return nil
 				}
@@ -1500,8 +1529,8 @@ func TestStagingFileModeVerifySaveErrorsAndPendingHoldErrors(t *testing.T) {
 
 		armBlocker.Store(true)
 		faulty.setFault(faultAfterCommit, context.DeadlineExceeded)
-		_, _, err = st.PinCandidateCAS(idx.Version, Node{ID: "n1", Features: []string{"f1"}}, "", "c1", nil)
-		if !errors.Is(err, ErrStagingUncertainCommit) || !errors.Is(err, checkpoint.ErrUncertainCommit) {
+		_, _, err = st.PinCandidateCAS(idx.Version, tatrix.Node{ID: "n1", Features: []string{"f1"}}, "", "c1", nil)
+		if !errors.Is(err, tatrix.ErrStagingUncertainCommit) || !errors.Is(err, checkpoint.ErrUncertainCommit) {
 			t.Fatalf("expected ErrStagingUncertainCommit, got %v", err)
 		}
 		if !strings.Contains(err.Error(), "persist pending ambiguous write hold") {
@@ -1511,12 +1540,12 @@ func TestStagingFileModeVerifySaveErrorsAndPendingHoldErrors(t *testing.T) {
 
 	t.Run("file_mode_adopt_and_rollback_verify_objects_and_check_save_errors", func(t *testing.T) {
 		dir := t.TempDir()
-		st := NewCASStore(dir)
+		st := tatrix.NewCASStore(dir)
 		idx, err := st.LoadOrInit("ctrl-file-check")
 		if err != nil {
 			t.Fatal(err)
 		}
-		idx, p1, err := st.PinCandidateCAS(idx.Version, Node{ID: "n1", Features: []string{"f1"}}, "", "c1", nil)
+		idx, p1, err := st.PinCandidateCAS(idx.Version, tatrix.Node{ID: "n1", Features: []string{"f1"}}, "", "c1", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1524,14 +1553,14 @@ func TestStagingFileModeVerifySaveErrorsAndPendingHoldErrors(t *testing.T) {
 		// Tamper p1 on disk -> file-mode AdoptCAS must fail closed with ErrCorruptPinObject.
 		tampered := p1
 		tampered.Candidate = "tampered-file-p1"
-		if err := save(filepath.Join(dir, "cas", p1.PinDigest+".json"), tampered); err != nil {
+		if err := tatrix.SaveJSON(filepath.Join(dir, "cas", p1.PinDigest+".json"), tampered); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := st.AdoptCAS(idx.Version, p1.PinDigest); !errors.Is(err, ErrCorruptPinObject) {
+		if _, _, err := st.AdoptCAS(idx.Version, p1.PinDigest); !errors.Is(err, tatrix.ErrCorruptPinObject) {
 			t.Fatalf("file-mode AdoptCAS on tampered pin = %v, want ErrCorruptPinObject", err)
 		}
 		// Restore valid p1 object and adopt cleanly.
-		if err := save(filepath.Join(dir, "cas", p1.PinDigest+".json"), p1); err != nil {
+		if err := tatrix.SaveJSON(filepath.Join(dir, "cas", p1.PinDigest+".json"), p1); err != nil {
 			t.Fatal(err)
 		}
 		idx, _, err = st.AdoptCAS(idx.Version, p1.PinDigest)
@@ -1540,18 +1569,18 @@ func TestStagingFileModeVerifySaveErrorsAndPendingHoldErrors(t *testing.T) {
 		}
 
 		// Tamper p1 again -> file-mode RollbackCAS must fail closed with ErrCorruptPinObject.
-		if err := save(filepath.Join(dir, "cas", p1.PinDigest+".json"), tampered); err != nil {
+		if err := tatrix.SaveJSON(filepath.Join(dir, "cas", p1.PinDigest+".json"), tampered); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, _, err := st.RollbackCAS(idx.Version, p1.PinDigest, "test", nil); !errors.Is(err, ErrCorruptPinObject) {
+		if _, _, _, err := st.RollbackCAS(idx.Version, p1.PinDigest, "test", nil); !errors.Is(err, tatrix.ErrCorruptPinObject) {
 			t.Fatalf("file-mode RollbackCAS on tampered pin = %v, want ErrCorruptPinObject", err)
 		}
-		if err := save(filepath.Join(dir, "cas", p1.PinDigest+".json"), p1); err != nil {
+		if err := tatrix.SaveJSON(filepath.Join(dir, "cas", p1.PinDigest+".json"), p1); err != nil {
 			t.Fatal(err)
 		}
 
 		// Pin linear child p2 so AdoptCAS supersedes p1 and RollbackCAS updates multiple pin files.
-		idx, p2, err := st.PinCandidateCAS(idx.Version, Node{ID: "n2", Features: []string{"f2"}}, p1.PinDigest, "c2", nil)
+		idx, p2, err := st.PinCandidateCAS(idx.Version, tatrix.Node{ID: "n2", Features: []string{"f2"}}, p1.PinDigest, "c2", nil)
 		if err != nil {
 			t.Fatal(err)
 		}

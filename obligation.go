@@ -77,10 +77,17 @@ type ReconcileOutcome struct {
 	Comparison  *effect.Comparison `json:"comparison,omitempty"`
 	Status      SlotStatus         `json:"status"`
 	ReceiptRef  string             `json:"receiptRef,omitempty"`
+	HealError   string             `json:"healError,omitempty"`
 }
 
 // ErrGrantRevoked is returned when a required right is not in ActiveGrants.
 var ErrGrantRevoked = errors.New("ada: required right revoked or not granted")
+
+// ErrLocalHeal marks a Lookup error where the authoritative remote outcome
+// (effect.Applied or effect.Rejected) was confirmed, but persisting the local
+// outbox heal write failed. Reconciliation preserves the confirmed remote
+// outcome (avoiding duplicate retries) and records the error in HealError.
+var ErrLocalHeal = errors.New("ada: local outbox heal failed after authoritative remote lookup")
 
 // ClassifyObligationRecovery is Ada's pure recovery classifier for contracttest.Recovery.
 func ClassifyObligationRecovery(lookup effect.Lookup, replay effect.Replay) effect.Disposition {
@@ -365,8 +372,13 @@ func (h *ObligationHost) ReconcileSending(ctx context.Context, gateCurrent bool)
 			continue
 		}
 		lookup, rcpt, lookupErr := h.receiver.Lookup(ctx, slot.OperationID)
+		var healErr string
 		if lookupErr != nil {
-			lookup = effect.Uncertain
+			if errors.Is(lookupErr, ErrLocalHeal) && (lookup == effect.Applied || lookup == effect.Rejected) {
+				healErr = lookupErr.Error()
+			} else {
+				lookup = effect.Uncertain
+			}
 		}
 		disp := effect.Recover(lookup, replay)
 		var cmpPtr *effect.Comparison
@@ -432,6 +444,7 @@ func (h *ObligationHost) ReconcileSending(ctx context.Context, gateCurrent bool)
 			Comparison:  cmpPtr,
 			Status:      updated.Status,
 			ReceiptRef:  updated.ReceiptRef,
+			HealError:   healErr,
 		})
 	}
 	h.mu.Lock()

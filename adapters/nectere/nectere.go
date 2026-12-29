@@ -332,17 +332,20 @@ func (r *Receiver) lookupPortAndHeal(ctx context.Context, swarmID, normID string
 	if !res.Found || res.Result == nil {
 		return lookup, ada.DeliveryReceipt{}, nil
 	}
+	rcpt := r.receiptFromPortResult(normID, *res.Result, r.defaultCost)
 	if rec != nil && (lookup == effect.Applied || lookup == effect.Rejected) {
 		nextStatus := turnloopapi.ApplyApplied
 		if lookup == effect.Rejected {
 			nextStatus = turnloopapi.ApplyRejected
 		}
 		ref := firstNonEmpty(res.Result.ReceiptDigest, delivery.FormatReceiptRef("nectere-rp:", res.Result.CanonicalDigest, receiptTokenLen))
-		_ = r.outbox.RecordActionOutcome(ctx, turnloopapi.ActionOutcome{
+		if herr := r.outbox.RecordActionOutcome(ctx, turnloopapi.ActionOutcome{
 			DecisionID: rec.DecisionID, ActionID: normID, Status: nextStatus, ReceiptRef: ref, RecordedAt: r.clock.Now().UTC(),
-		})
+		}); herr != nil {
+			return lookup, rcpt, fmt.Errorf("adapters/nectere: heal outbox outcome: %w: %w", ada.ErrLocalHeal, herr)
+		}
 	}
-	return lookup, r.receiptFromPortResult(normID, *res.Result, r.defaultCost), nil
+	return lookup, rcpt, nil
 }
 
 // Lookup inspects Nectere's real TurnLoop SQLite outbox by exact composite key

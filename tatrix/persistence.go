@@ -243,3 +243,13 @@ func save(path string, v any) error {
 	defer d.Close()
 	return d.Sync()
 }
+
+// SaveJSON atomically writes v as indented JSON with fsync and directory sync.
+func SaveJSON(path string, v any) error {
+	return save(path, v)
+}
+
+// LockDir acquires a non-blocking exclusive OS lock on dir.
+func LockDir(dir string) (*os.File, error) {
+	return lockDir(dir)
+}

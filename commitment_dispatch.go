@@ -513,11 +513,16 @@ func (h *CommitmentHost) ReconcileOpenSlots(ctx context.Context, gateCurrent, pe
 		}
 		expectedAttempt := slot.Attempts
 		lookup, rcpt, lookupErr := h.receiver.Lookup(ctx, slot.OperationID)
+		var healErr string
 		if lookupErr != nil {
 			if errors.Is(lookupErr, obligation.ErrReceiptInvalid) {
 				return outcomes, lookupErr
 			}
-			lookup = effect.Uncertain
+			if errors.Is(lookupErr, ErrLocalHeal) && (lookup == effect.Applied || lookup == effect.Rejected) {
+				healErr = lookupErr.Error()
+			} else {
+				lookup = effect.Uncertain
+			}
 		}
 		liveGate := gateCurrent && !permissionWithdrawn && h.hasLiveDispatchRights() && !h.shadowOnly
 		replay := effect.Replay{
@@ -634,6 +639,7 @@ func (h *CommitmentHost) ReconcileOpenSlots(ctx context.Context, gateCurrent, pe
 			Comparison:  cmpPtr,
 			Status:      updated.Status,
 			ReceiptRef:  updated.ReceiptRef,
+			HealError:   healErr,
 		})
 	}
 	h.mu.Lock()

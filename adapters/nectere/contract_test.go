@@ -674,6 +674,9 @@ END;`); err != nil {
 		if len(outcomes) != 1 || outcomes[0].Lookup != effect.Applied || outcomes[0].Status != ada.SlotApplied {
 			t.Fatalf("outcomes = %+v, want Applied/SlotApplied despite local heal failure", outcomes)
 		}
+		if !strings.Contains(outcomes[0].HealError, "injected action_outbox heal failure") {
+			t.Fatalf("outcomes[0].HealError = %q, want injected action_outbox heal failure", outcomes[0].HealError)
+		}
 		// Subsequent ReconcileSending does not revisit settled SlotApplied.
 		again, err := oh2.ReconcileSending(ctx, true)
 		if err != nil || len(again) != 0 {
@@ -706,8 +709,9 @@ END;`); err != nil {
 	})
 
 	// (b) Terminal partial commit during Lookup heal: UPDATE action_outbox succeeds (OutboxApplied)
-	// while UpdateDecisionStatus(DecisionSettled) fails; Lookup returns Applied, and a later direct
-	// rx.Lookup short-circuits on OutboxApplied (nectere.go:284-286) without backfilling DecisionSettled.
+	// while UpdateDecisionStatus(DecisionSettled) fails; Lookup preserves Applied and surfaces
+	// ada.ErrLocalHeal wrapping the settle error, and a later direct rx.Lookup short-circuits on
+	// OutboxApplied without backfilling DecisionSettled.
 	t.Run("partial_commit_decision_settle_failure_not_backfilled", func(t *testing.T) {
 		lp := adaptertest.StartLoopbackPort(t, "ada-heal-b", "heal-token-b")
 		proj := lp.CreateRepairableSlot(t, "task-heal-b", "deliv-heal-b", "loss_heal_b")
@@ -755,8 +759,8 @@ END;`); err != nil {
 		}
 
 		lk1, rcpt1, err := rx.Lookup(ctx, opID)
-		if err != nil || lk1 != effect.Applied || !rcpt1.Applied {
-			t.Fatalf("Lookup during decision settle failure = (%q, %+v, %v), want Applied", lk1, rcpt1, err)
+		if !errors.Is(err, ada.ErrLocalHeal) || !strings.Contains(err.Error(), "injected decisions settle failure") || lk1 != effect.Applied || !rcpt1.Applied {
+			t.Fatalf("Lookup during decision settle failure = (%q, %+v, %v), want Applied with ErrLocalHeal", lk1, rcpt1, err)
 		}
 		if _, err := rawDB.ExecContext(ctx, `DROP TRIGGER fail_decision_settle;`); err != nil {
 			t.Fatalf("DROP TRIGGER: %v", err)
