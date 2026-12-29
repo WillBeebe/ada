@@ -33,12 +33,12 @@ type fixedClock struct {
 func (c fixedClock) Now() time.Time { return c.now }
 
 type loopbackEnv struct {
-	host       *turnloopapi.ReviewHost
-	swarmID    string
-	principal  string
-	validPort  evnectere.ReviewPort
-	badAuth    evnectere.ReviewPort
-	serverURL  string
+	host      *turnloopapi.ReviewHost
+	swarmID   string
+	principal string
+	validPort evnectere.ReviewPort
+	badAuth   evnectere.ReviewPort
+	serverURL string
 }
 
 func newLoopbackReviewEnv(t *testing.T, principal string) *loopbackEnv {

@@ -1557,9 +1557,9 @@ func TestSeparateStagedNewLaunchPathPausedZeroReadBackThenAuthorizedRamp(t *test
 func TestFari5OwnershipPolicyDecisionTables(t *testing.T) {
 	// Verify compiled Fari 5 classify_handoff codes.
 	for _, tc := range []struct {
-		name                                                          string
-		grant, notQ, active, noGaps, epoch, cfg, owner, pend, exclOK  bool
-		want                                                          uint8
+		name                                                         string
+		grant, notQ, active, noGaps, epoch, cfg, owner, pend, exclOK bool
+		want                                                         uint8
 	}{
 		{"allow", true, true, true, true, true, true, true, true, true, 0},
 		{"missing_grant", false, true, true, true, true, true, true, true, true, 1},
@@ -1580,9 +1580,9 @@ func TestFari5OwnershipPolicyDecisionTables(t *testing.T) {
 
 	// Verify compiled Fari 5 authorize_managed_write codes.
 	for _, tc := range []struct {
-		name                                                     string
-		owned, handoff, grant, excl, active, epoch, cfg, policy  bool
-		want                                                     uint8
+		name                                                    string
+		owned, handoff, grant, excl, active, epoch, cfg, policy bool
+		want                                                    uint8
 	}{
 		{"allow_launch", true, false, true, true, true, true, true, true, 0},
 		{"allow_handoff", true, true, true, true, true, true, true, true, 0},
@@ -1601,9 +1601,9 @@ func TestFari5OwnershipPolicyDecisionTables(t *testing.T) {
 
 	// Verify compiled Fari 5 classify_shadow codes.
 	for _, tc := range []struct {
-		name                                         string
-		consistent, harm, gaps, stopped, owned, mut  bool
-		want                                         uint8
+		name                                        string
+		consistent, harm, gaps, stopped, owned, mut bool
+		want                                        uint8
 	}{
 		{"inconsistent", false, false, false, false, false, false, 0},
 		{"open_gaps", true, false, true, false, true, true, 0},

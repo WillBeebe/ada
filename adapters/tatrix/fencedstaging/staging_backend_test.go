@@ -888,9 +888,12 @@ func TestStagingCrashBetweenObjectWriteAndIndexCASOrphanRecovery(t *testing.T) {
 // TestStagingInterruptedResponseReconciliation exercises:
 // (A) Commit succeeded before response timeout -> automatic read-back reconciliation;
 // (B) Commit succeeded with auto-reconcile disabled -> durable hold, refusal of fallback/export/mutations,
-//     and ReconcilePendingWrite after reopen;
+//
+//	and ReconcilePendingWrite after reopen;
+//
 // (C) Timeout BEFORE commit -> ReconcilePendingWrite holds (never treated as absence), refuses fallback,
-//     and FenceAndResolvePendingWrite fences the interrupted epoch and commits cleanly.
+//
+//	and FenceAndResolvePendingWrite fences the interrupted epoch and commits cleanly.
 func TestStagingInterruptedResponseReconciliation(t *testing.T) {
 	t.Run("auto_readback_after_committed_timeout", func(t *testing.T) {
 		dir := t.TempDir()

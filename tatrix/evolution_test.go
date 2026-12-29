@@ -1338,11 +1338,21 @@ func TestMutatingAdvisorNoChangeAndErrorCannotCorruptStateAcrossRestart(t *testi
 					ObservedHasRollback:       out.HasRollback,
 				}, nil
 			},
-			RunBuildCheck:  func(_ context.Context, _ DelegationContract, p VerifiedPatch) (CheckProof, error) { return CheckProof{PatchDigest: p.PatchDigest, Passed: true}, nil },
-			RunRaceCheck:   func(_ context.Context, _ DelegationContract, p VerifiedPatch) (CheckProof, error) { return CheckProof{PatchDigest: p.PatchDigest, Passed: true}, nil },
-			RunParityCheck: func(_ context.Context, _ DelegationContract, p VerifiedPatch) (CheckProof, error) { return CheckProof{PatchDigest: p.PatchDigest, Passed: true}, nil },
-			RunRegress:     func(_ context.Context, _ DelegationContract, p VerifiedPatch) (CheckProof, error) { return CheckProof{PatchDigest: p.PatchDigest, Passed: true}, nil },
-			RunCompat:      func(_ context.Context, _ DelegationContract, p VerifiedPatch) (CheckProof, error) { return CheckProof{PatchDigest: p.PatchDigest, Passed: true}, nil },
+			RunBuildCheck: func(_ context.Context, _ DelegationContract, p VerifiedPatch) (CheckProof, error) {
+				return CheckProof{PatchDigest: p.PatchDigest, Passed: true}, nil
+			},
+			RunRaceCheck: func(_ context.Context, _ DelegationContract, p VerifiedPatch) (CheckProof, error) {
+				return CheckProof{PatchDigest: p.PatchDigest, Passed: true}, nil
+			},
+			RunParityCheck: func(_ context.Context, _ DelegationContract, p VerifiedPatch) (CheckProof, error) {
+				return CheckProof{PatchDigest: p.PatchDigest, Passed: true}, nil
+			},
+			RunRegress: func(_ context.Context, _ DelegationContract, p VerifiedPatch) (CheckProof, error) {
+				return CheckProof{PatchDigest: p.PatchDigest, Passed: true}, nil
+			},
+			RunCompat: func(_ context.Context, _ DelegationContract, p VerifiedPatch) (CheckProof, error) {
+				return CheckProof{PatchDigest: p.PatchDigest, Passed: true}, nil
+			},
 			RunAcceptanceTests: func(_ context.Context, _ DelegationContract, p VerifiedPatch, _ []string) (CheckProof, error) {
 				return CheckProof{PatchDigest: p.PatchDigest, Passed: true, PassedTests: []string{"TestFakeWeak"}}, nil
 			},

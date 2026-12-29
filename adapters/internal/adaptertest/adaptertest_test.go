@@ -97,21 +97,21 @@ type refPayload struct {
 }
 
 type refRow struct {
-	OpID            string                       `json:"opId"`
-	Digest          string                       `json:"digest"`
-	Status          string                       `json:"status"` // prepared, inflight, applied, rejected, unresolved
-	ReceiptRef      string                       `json:"receiptRef"`
-	SwarmID         string                       `json:"swarmId"`
-	Outcome         evnectere.RepairOutcome      `json:"outcome"`
+	OpID       string                  `json:"opId"`
+	Digest     string                  `json:"digest"`
+	Status     string                  `json:"status"` // prepared, inflight, applied, rejected, unresolved
+	ReceiptRef string                  `json:"receiptRef"`
+	SwarmID    string                  `json:"swarmId"`
+	Outcome    evnectere.RepairOutcome `json:"outcome"`
 }
 
 type refReceiver struct {
-	path   string
-	caps   adaptertest.Capabilities
-	opts   adaptertest.ReceiverOptions
-	clock  evcontract.Clock
-	mu     sync.Mutex
-	execs  map[string]int
+	path  string
+	caps  adaptertest.Capabilities
+	opts  adaptertest.ReceiverOptions
+	clock evcontract.Clock
+	mu    sync.Mutex
+	execs map[string]int
 }
 
 func (r *refReceiver) DurableDeduplication() bool { return !r.opts.DisableDurableDedup }

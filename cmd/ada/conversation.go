@@ -11,11 +11,11 @@ import (
 	"os"
 	"strings"
 
-	"github.com/WillBeebe/ada/conversation"
 	"github.com/WillBeebe/ada-conversation/capture"
 	"github.com/WillBeebe/ada-conversation/controlkit"
 	"github.com/WillBeebe/ada-conversation/providers"
 	"github.com/WillBeebe/ada-conversation/turn"
+	"github.com/WillBeebe/ada/conversation"
 )
 
 // conversationCLIOptions configures Ada's local ada-conversation host adapter.

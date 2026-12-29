@@ -204,17 +204,17 @@ func (c *CountingReviewPort) LookupRepair(ctx context.Context, scope evnectere.R
 // StubReviewPort is an in-memory deterministic ReviewPort for synthetic port
 // outcome, receipt-prefix, and lookup-error testing.
 type StubReviewPort struct {
-	mu           sync.Mutex
-	outcome      evnectere.RepairOutcome
-	receiptRef   string
-	blockedWhy   string
-	repairErr    error
-	lookupErr    error
-	stored       map[string]evnectere.RepairPendingSlotResult
-	repairCalls  int
-	lookupCalls  int
-	lastRequest  evnectere.RepairPendingSlotRequest
-	clock        evcontract.Clock
+	mu          sync.Mutex
+	outcome     evnectere.RepairOutcome
+	receiptRef  string
+	blockedWhy  string
+	repairErr   error
+	lookupErr   error
+	stored      map[string]evnectere.RepairPendingSlotResult
+	repairCalls int
+	lookupCalls int
+	lastRequest evnectere.RepairPendingSlotRequest
+	clock       evcontract.Clock
 }
 
 var _ evnectere.ReviewPort = (*StubReviewPort)(nil)
