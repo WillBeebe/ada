@@ -293,6 +293,7 @@ func TestSelfReadingViewObservableAndFallbackSingleSubscription(t *testing.T) {
 			defer func() { _ = reader.Close() }()
 
 			var pubCount atomic.Int32
+			pubCh := make(chan struct{}, 1)
 			lim := defaultSelfViewLimits()
 			v, err := host.NewSelfReadingView(SelfReadingViewConfig{
 				Audience: aud,
@@ -314,6 +315,10 @@ func TestSelfReadingViewObservableAndFallbackSingleSubscription(t *testing.T) {
 				},
 				OnPublish: func(_ mater.Guard, _ self.Reading) {
 					pubCount.Add(1)
+					select {
+					case pubCh <- struct{}{}:
+					default:
+					}
 				},
 			})
 			if err != nil {
@@ -334,6 +339,13 @@ func TestSelfReadingViewObservableAndFallbackSingleSubscription(t *testing.T) {
 			}
 			v.Approve("pin-1")
 			cur := waitSelfPublished(t, v)
+			pubTimer := time.NewTimer(3 * time.Second)
+			select {
+			case <-pubCh:
+			case <-pubTimer.C:
+				t.Fatalf("timed out waiting for OnPublish callback (pubCount=%d)", pubCount.Load())
+			}
+			pubTimer.Stop()
 			if cur.Binding.MemoryPin != "pin-1" || cur.ByteSize == 0 || pubCount.Load() < 1 {
 				t.Fatalf("unexpected reading: pin=%q byteSize=%d pubCount=%d", cur.Binding.MemoryPin, cur.ByteSize, pubCount.Load())
 			}
