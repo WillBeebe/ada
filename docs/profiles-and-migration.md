@@ -114,14 +114,18 @@ import nectereobs "github.com/WillBeebe/ada/adapters/self/operational/nectere"
 - `ambiguous import: found package github.com/WillBeebe/ada/conversation in multiple modules`
 - `ambiguous import: found package github.com/WillBeebe/ada/adapters/nectere in multiple modules`
 
-**Upgrade both pins together** (once P01/P02 tags exist):
+**Upgrade the root pin and nested modules together.** When upgrading a consumer from `ada@v0.4.4` to *multiple* `v0.1.0` nested modules in one command, include `github.com/WillBeebe/ada@v0.5.0` explicitly alongside them (omitting any nested module you do not import):
 
 ```sh
 go get \
-  github.com/WillBeebe/ada@<clean-ada-tag> \
-  github.com/WillBeebe/ada/conversation@<av-tag> \
-  github.com/WillBeebe/ada/adapters/nectere@<an-tag>
+  github.com/WillBeebe/ada@v0.5.0 \
+  github.com/WillBeebe/ada/conversation@v0.1.0 \
+  github.com/WillBeebe/ada/adapters/nectere@v0.1.0 \
+  github.com/WillBeebe/ada/adapters/self/operational/nectere@v0.1.0
 ```
+
+- **Why the explicit root pin matters:** Omitting `github.com/WillBeebe/ada@v0.5.0` when passing multiple `v0.1.0` nested modules causes `go get` to try resolving `ada@v0.1.0` matching the nested tag and fail (`requires github.com/WillBeebe/ada@v0.5.0, not github.com/WillBeebe/ada@v0.1.0 (matching github.com/WillBeebe/ada/adapters/nectere@v0.1.0)`).
+- **Single-module vs. hand-edited `go.mod`:** Running `go get github.com/WillBeebe/ada/conversation@v0.1.0` by itself auto-lifts `ada` from `v0.4.4` to `v0.5.0`, whereas hand-editing `go.mod` to add a nested module while leaving `ada v0.4.4` and running `go mod tidy` fails with `ambiguous import` under Go 1.27 lazy module graph pruning.
 
 **SQLite driver registration:** The decoupled `github.com/WillBeebe/nectere/v2/turnloopapi` no longer pulls in Nectere's `internal/server`, so it no longer transitively registers `modernc.org/sqlite`. `AN` registers `_ "modernc.org/sqlite"` explicitly; `AO` production code stays driver-free because it accepts a `NectereReader`/`NectereSnapshot`. Any caller opening a real SQLite `*turnloopapi.OutboxStore` (including `AO` tests) must import `_ "modernc.org/sqlite"`.
 
