@@ -17,7 +17,6 @@ import (
 	"github.com/WillBeebe/mater"
 	"github.com/WillBeebe/mater/effect"
 	"github.com/WillBeebe/mater/memory"
-	"github.com/WillBeebe/nectere/v2/turnloopapi"
 )
 
 func testAudience() self.Audience {
@@ -45,8 +44,6 @@ func TestReadOnlyAdapterSurfaceNoMutatingMethods(t *testing.T) {
 		reflect.TypeFor[operational.MemoryLedgerReader](),
 		reflect.TypeFor[*operational.EventumAdapter](),
 		reflect.TypeFor[operational.EventumReader](),
-		reflect.TypeFor[*operational.NectereAdapter](),
-		reflect.TypeFor[operational.NectereReader](),
 	}
 	for _, rt := range types {
 		for i := 0; i < rt.NumMethod(); i++ {
@@ -896,7 +893,7 @@ func assertUniformUnavailable(t *testing.T, err error) {
 	}
 }
 
-func TestEventumAndNectereReadOnlyAdapters(t *testing.T) {
+func TestEventumReadOnlyAdapter(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
 	aud := testAudience()
@@ -949,62 +946,14 @@ func TestEventumAndNectereReadOnlyAdapters(t *testing.T) {
 		t.Fatalf("nil Eventum adapter must return ObsUnknown + ErrUnavailable, got %+v err=%v", nilSum, nilErr)
 	}
 
-	// 2. Real Nectere turnloopapi.OutboxStore.
-	obStore, err := turnloopapi.OpenOutboxStore(ctx, filepath.Join(dir, "nectere.db"))
-	if err != nil {
-		t.Fatalf("turnloopapi.OpenOutboxStore: %v", err)
-	}
-	defer func() { _ = obStore.Close() }()
-
-	if _, _, err := obStore.CommitVerificationAction(ctx, turnloopapi.VerificationActionSpec{
-		DecisionID: "dec-1", ActionID: "op-7", SwarmID: "swarm-1", TaskName: "task-1",
-		ReviewID: "slot-1", PlanHead: "head-1", TriggerEventID: "ev-1",
-		SubjectDigest: "sha256:sub", TaskGeneration: 1, Now: now,
-	}); err != nil {
-		t.Fatalf("CommitVerificationAction: %v", err)
-	}
-	if _, err := obStore.MarkActionDispatched(ctx, "dec-1", "op-7", now); err != nil {
-		t.Fatalf("MarkActionDispatched: %v", err)
-	}
-	if err := obStore.CommitTurnObservation(ctx, turnloopapi.TurnObservation{
-		Source: "driver", EventID: "obs-1", SwarmID: "swarm-1", RootSwarmID: "swarm-1",
-		Runtime: "leaseworker", SessionIncarnation: "i-42", MemberName: "w-1", MemberRole: "worker",
-		LogicalTurnID: "turn-1", Phase: "post_turn", MonotonicSeq: 9, TaskName: "task-1",
-		TaskGeneration: 1, ObservedAt: now, RecordedAt: now,
-	}); err != nil {
-		t.Fatalf("CommitTurnObservation: %v", err)
-	}
-
-	necAdapter := operational.NewNectereAdapter(obStore, "swarm-1")
-	necSummary, necDuties, necOps, err := necAdapter.ReadSummary(ctx, aud.PartitionKey(), now)
-	if err != nil {
-		t.Fatalf("NectereAdapter.ReadSummary: %v", err)
-	}
-	if necSummary.System != "nectere" || necSummary.OpenObligations != 1 || necSummary.UncertainEffects != 1 || necSummary.LastRevision != "seq-9" {
-		t.Fatalf("unexpected Nectere summary: %+v", necSummary)
-	}
-	if len(necDuties) != 1 || len(necOps) != 1 || necOps[0].Outcome != "unknown" || necOps[0].DispatchCount != 1 {
-		t.Fatalf("unexpected Nectere duties/ops: duties=%+v ops=%+v", necDuties, necOps)
-	}
-
-	// Verify Snapshot adapters for Eventum & Nectere (zero vs observed).
+	// Verify Snapshot adapter for Eventum (zero vs observed).
 	evSnapAdapter := operational.NewEventumSnapshotAdapter(operational.EventumSnapshot{SwarmID: "swarm-empty", ObservedAt: now})
 	evEmptySum, _, _, err := evSnapAdapter.ReadSummary(ctx, aud.PartitionKey(), now)
 	if err != nil || evEmptySum.SourceState != self.ObsZero {
 		t.Fatalf("empty EventumSnapshot expected ObsZero, got %+v err=%v", evEmptySum, err)
 	}
-	necSnapAdapter := operational.NewNectereSnapshotAdapter(operational.NectereSnapshot{SwarmID: "swarm-empty", ObservedAt: now})
-	necEmptySum, _, _, err := necSnapAdapter.ReadSummary(ctx, aud.PartitionKey(), now)
-	if err != nil || necEmptySum.SourceState != self.ObsZero {
-		t.Fatalf("empty NectereSnapshot expected ObsZero, got %+v err=%v", necEmptySum, err)
-	}
-	nilNec := operational.NewNectereAdapter(nil, "swarm-1")
-	nilNecSum, _, _, nilNecErr := nilNec.ReadSummary(ctx, aud.PartitionKey(), now)
-	if !errors.Is(nilNecErr, self.ErrUnavailable) || nilNecSum.SourceState != self.ObsUnknown {
-		t.Fatalf("nil Nectere adapter expected ObsUnknown + ErrUnavailable, got %+v err=%v", nilNecSum, nilNecErr)
-	}
 
-	// Blank swarmID and cross-swarm records in Eventum & Nectere adapters fail closed with ObsUnknown + ErrUnavailable.
+	// Blank swarmID and cross-swarm records in Eventum adapter fail closed with ObsUnknown + ErrUnavailable.
 	if s, _, _, err := operational.NewEventumAdapter(evStore, "").ReadSummary(ctx, aud.PartitionKey(), now); !errors.Is(err, self.ErrUnavailable) || s.SourceState != self.ObsUnknown {
 		t.Fatalf("blank Eventum swarmID must fail closed, got %+v err=%v", s, err)
 	}
@@ -1013,18 +962,6 @@ func TestEventumAndNectereReadOnlyAdapters(t *testing.T) {
 	}
 	if s, _, _, err := operational.MapEventumSummary("swarm-other", aud.PartitionKey(), nil, []reviewwatch.RepairIntent{intent}, now); !errors.Is(err, self.ErrUnavailable) || s.SourceState != self.ObsUnknown {
 		t.Fatalf("cross-swarm Eventum intent must fail closed, got %+v err=%v", s, err)
-	}
-	if s, _, _, err := operational.NewNectereAdapter(obStore, "").ReadSummary(ctx, aud.PartitionKey(), now); !errors.Is(err, self.ErrUnavailable) || s.SourceState != self.ObsUnknown {
-		t.Fatalf("blank Nectere swarmID must fail closed, got %+v err=%v", s, err)
-	}
-	if s, _, _, err := operational.MapNectereSummary("swarm-other", aud.PartitionKey(), nil, []turnloopapi.DecisionRecord{{DecisionID: "d", SwarmID: "swarm-1"}}, nil, now); !errors.Is(err, self.ErrUnavailable) || s.SourceState != self.ObsUnknown {
-		t.Fatalf("cross-swarm Nectere decision must fail closed, got %+v err=%v", s, err)
-	}
-	if s, _, _, err := operational.MapNectereSummary("swarm-other", aud.PartitionKey(), []turnloopapi.OutboxAction{{ActionID: "a", SwarmID: "swarm-1"}}, nil, nil, now); !errors.Is(err, self.ErrUnavailable) || s.SourceState != self.ObsUnknown {
-		t.Fatalf("cross-swarm Nectere action must fail closed, got %+v err=%v", s, err)
-	}
-	if s, _, _, err := operational.MapNectereSummary("swarm-other", aud.PartitionKey(), nil, nil, []turnloopapi.TurnObservation{{EventID: "o", SwarmID: "swarm-1"}}, now); !errors.Is(err, self.ErrUnavailable) || s.SourceState != self.ObsUnknown {
-		t.Fatalf("cross-swarm Nectere observation must fail closed, got %+v err=%v", s, err)
 	}
 
 	// Verify Effect lookup compatibility on op-7: outcome "unknown" + dispatch 1 must not repeat.

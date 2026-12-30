@@ -44,10 +44,16 @@ jobs:
             echo "$unformatted" >&2
             exit 1
           fi
-      - name: Verify module dependencies
-        run: go mod verify
-      - name: Vet root module
-        run: go vet -mod=readonly ./...
+      - name: Verify root module dependencies
+        run: |
+          set -euo pipefail
+          go mod verify
+          go mod tidy -diff
+      - name: Build and vet root module
+        run: |
+          set -euo pipefail
+          go build -mod=readonly ./...
+          go vet -mod=readonly ./...
 
   test-root:
     name: Test root module
@@ -64,13 +70,48 @@ jobs:
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: go.mod
-      - name: Test root module with race detector (excluding cross-repo drill)
+      - name: Test root module with race detector
         run: |
           set -euo pipefail
-          # TestE2EDrill_ActivationBoundaryAndCrossRepoContracts requires sibling
-          # checkouts (../ada-conversation, ../catena-labs, ../nectere) not present
-          # in a standalone single-repo checkout.
-          go test -mod=readonly -race -shuffle=on -count=1 -skip '^TestE2EDrill_ActivationBoundaryAndCrossRepoContracts$' ./...
+          # Always-on core suite includes TestE2EDrill_ActivationBoundary.
+          # Sibling-repo assertions (TestE2EDrill_CrossRepoContracts) require
+          # ../ada-conversation, ../catena-labs, and ../nectere and run under
+          # -tags=integration via `make verify-integrations`.
+          go test -mod=readonly -race -shuffle=on -count=1 ./...
+
+  test-root-archive:
+    name: Test root archive without optional modules
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Go from go.mod
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+      - name: Build and test stock root without optional directories
+        run: |
+          set -euo pipefail
+          arch="$(mktemp -d)"
+          trap 'rm -rf "$arch"' EXIT
+          tar --exclude='.git' -cf - . | tar -C "$arch" -xf -
+          rm -rf \
+            "$arch/conversation" \
+            "$arch/adapters/nectere" \
+            "$arch/adapters/self/operational/nectere" \
+            "$arch/bundle"
+          cd "$arch"
+          go mod verify
+          go mod tidy -diff
+          go build -mod=readonly ./...
+          go build -mod=readonly -o "$arch/ada-core" ./cmd/ada
+          go vet -mod=readonly ./...
+          go test -mod=readonly -count=1 . ./cmd/ada ./tatrix
 
   test-pgwirecas:
     name: Test nested pgwirecas module
@@ -90,26 +131,29 @@ jobs:
       - name: Set up Go from go.mod
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
-          go-version-file: go.mod
-      - name: Verify pgwirecas module dependencies
-        run: go mod verify
-      - name: Vet pgwirecas module
-        run: go vet -mod=readonly ./...
-      - name: Test pgwirecas module with race detector
-        run: go test -mod=readonly -race -shuffle=on -count=1 ./...
+          go-version-file: adapters/self/sharedstore/pgwirecas/go.mod
+      - name: Verify, build, vet, and test pgwirecas module standalone
+        run: |
+          set -euo pipefail
+          go mod verify
+          go mod tidy -diff
+          go build -mod=readonly ./...
+          go vet -mod=readonly ./...
+          go test -mod=readonly -race -shuffle=on -count=1 ./...
 
   test:
     name: Test
-    needs: [static, test-root, test-pgwirecas]
+    needs: [static, test-root, test-root-archive, test-pgwirecas]
     if: always()
     runs-on: ubuntu-latest
     permissions: {}
     timeout-minutes: 5
     steps:
-      - name: Verify all Ada CI jobs succeeded
+      - name: Verify all required Ada root CI jobs succeeded
         env:
           RES_STATIC: ${{ needs.static.result }}
           RES_ROOT: ${{ needs.test-root.result }}
+          RES_ROOT_ARCHIVE: ${{ needs.test-root-archive.result }}
           RES_PGWIRECAS: ${{ needs.test-pgwirecas.result }}
         run: |
           set -euo pipefail
@@ -117,12 +161,13 @@ jobs:
           for pair in \
             "static:${RES_STATIC}" \
             "test-root:${RES_ROOT}" \
+            "test-root-archive:${RES_ROOT_ARCHIVE}" \
             "test-pgwirecas:${RES_PGWIRECAS}"; do
             name="${pair%%:*}"
             res="${pair#*:}"
-            echo "${name}: ${res}"
+            echo "${name}: ${res:-<missing>}"
             if [[ "$res" != "success" ]]; then
-              echo "::error::Required upstream job '${name}' did not succeed (result=${res})"
+              echo "::error::Required upstream job '${name}' did not succeed (result=${res:-<missing>})"
               failed=1
             fi
           done

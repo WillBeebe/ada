@@ -676,8 +676,8 @@ func TestQ0SubprocessColdRestartAndCLIModes(t *testing.T) {
 		t.Fatalf("expected typed unavailable coverage for development, got: %s", outDev)
 	}
 
-	// 5b. Deterministic barrier tests exercising cmd/ada/main.go's host-coordinated session guard
-	// (run while gen-before is active and unrevoked, via `go test -overlay` so unowned cmd/ada/*_test.go stay untouched).
+	// 5b. Deterministic barrier tests exercising internal/adacli's host-coordinated session guard
+	// (run while gen-before is active and unrevoked, via `go test -overlay` so unowned internal/adacli/*_test.go stay untouched).
 	q0RunMainGuardBarrierOverlayTest(t, stateDir, validRaw, bind1, host1, ledger, lim)
 	q0WriteSessionRawAtomic(t, stateDir, validRaw)
 
@@ -855,7 +855,7 @@ func q0RunMainGuardBarrierOverlayTest(t *testing.T, stateDir string, validRaw []
 	if err := os.WriteFile(updFile, updRaw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	overlaySrc := `package main
+	overlaySrc := `package adacli
 
 import (
 	"bytes"
@@ -971,7 +971,7 @@ func TestQ0MainGuardBarriers(t *testing.T) {
 	if err := os.WriteFile(overlayGo, []byte(overlaySrc), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	targetAbs, err := filepath.Abs(filepath.Join("cmd", "ada", "q0_barrier_overlay_test.go"))
+	targetAbs, err := filepath.Abs(filepath.Join("internal", "adacli", "q0_barrier_overlay_test.go"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -985,16 +985,22 @@ func TestQ0MainGuardBarriers(t *testing.T) {
 	if err := os.WriteFile(overlayPath, overlayJSON, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(t.Context(), "go", "test", "-mod=readonly", "-count=1", "-overlay="+overlayPath, "-run=^TestQ0MainGuardBarriers$", "./cmd/ada")
+	cmd := exec.CommandContext(t.Context(), "go", "test", "-mod=readonly", "-count=1", "-v", "-overlay="+overlayPath, "-run=^TestQ0MainGuardBarriers$", "./internal/adacli")
 	cmd.Env = append(os.Environ(),
 		"GOWORK=off", "GOPROXY=off",
 		"Q0_STATE_DIR="+stateDir,
 		"Q0_VALID_FILE="+validFile,
 		"Q0_UPD_FILE="+updFile,
 	)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	out, err := cmd.CombinedOutput()
+	if err != nil {
 		t.Fatalf("overlay barrier test failed: %v\n%s", err, out)
 	}
+	outStr := string(out)
+	if !strings.Contains(outStr, "--- PASS: TestQ0MainGuardBarriers") || strings.Contains(outStr, "no tests to run") {
+		t.Fatalf("overlay barrier test did not execute TestQ0MainGuardBarriers:\n%s", outStr)
+	}
+	t.Logf("Q0_OVERLAY_BARRIERS_PASS target=./internal/adacli\n%s", strings.TrimSpace(outStr))
 }
 
 func TestQ0ShadowComparisonVsFirstWake(t *testing.T) {

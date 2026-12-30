@@ -17,6 +17,7 @@ import (
 	"github.com/WillBeebe/ada"
 	"github.com/WillBeebe/ada/adapters/internal/adaptertest"
 	adanectere "github.com/WillBeebe/ada/adapters/nectere"
+	"github.com/WillBeebe/ada/adapters/nectere/internal/loopbacktest"
 	evnectere "github.com/WillBeebe/eventum/adapter/nectere"
 	evcontract "github.com/WillBeebe/eventum/contract"
 	"github.com/WillBeebe/mater"
@@ -203,7 +204,7 @@ func nectereContractTarget(baseSwarm string) adaptertest.Target {
 }
 
 func TestNectereSharedContractSuite(t *testing.T) {
-	adaptertest.RunContractSuite(t, nectereContractTarget("swm-nectere-contract"))
+	loopbacktest.RunContractSuite(t, nectereContractTarget("swm-nectere-contract"))
 }
 
 func openRawOutboxSQLite(t *testing.T, dbPath string) *sql.DB {
@@ -467,7 +468,7 @@ func TestNectereContractLoopbackConflicts(t *testing.T) {
 	clk := adaptertest.NewFixedClock(time.Date(2026, 12, 24, 13, 15, 0, 0, time.UTC))
 
 	t.Run("stale_epoch_and_assignment_after_prior_repair", func(t *testing.T) {
-		lp := adaptertest.StartLoopbackPort(t, "ada-conflict-1", "conflict-token-1")
+		lp := loopbacktest.StartLoopbackPort(t, "ada-conflict-1", "conflict-token-1")
 		proj := lp.CreateRepairableSlot(t, "task-conflict-slot", "deliv-conflict", "loss_conflict")
 
 		ob, err := turnloopapi.OpenOutboxStore(ctx, filepath.Join(t.TempDir(), "conflict-epoch.db"))
@@ -519,7 +520,7 @@ func TestNectereContractLoopbackConflicts(t *testing.T) {
 	})
 
 	t.Run("shared_opid_canonical_digest_conflict_409", func(t *testing.T) {
-		lp := adaptertest.StartLoopbackPort(t, "ada-conflict-2", "conflict-token-2")
+		lp := loopbacktest.StartLoopbackPort(t, "ada-conflict-2", "conflict-token-2")
 		proj1 := lp.CreateRepairableSlot(t, "task-digest-1", "deliv-d1", "loss_d1")
 		proj2 := lp.CreateRepairableSlot(t, "task-digest-2", "deliv-d2", "loss_d2")
 
@@ -600,7 +601,7 @@ func TestNectereContractHealFailureOracles(t *testing.T) {
 	// ObligationHost settles SlotApplied (stopping retries), local action_outbox remains OutboxDispatched,
 	// and a later direct rx.Lookup completes local healing with 0 duplicate RepairPendingSlot calls.
 	t.Run("action_outbox_heal_failure_recovered_by_direct_lookup", func(t *testing.T) {
-		lp := adaptertest.StartLoopbackPort(t, "ada-heal-a", "heal-token-a")
+		lp := loopbacktest.StartLoopbackPort(t, "ada-heal-a", "heal-token-a")
 		proj := lp.CreateRepairableSlot(t, "task-heal-a", "deliv-heal-a", "loss_heal_a")
 		cp := adaptertest.NewCountingReviewPort(lp.Client)
 
@@ -713,7 +714,7 @@ END;`); err != nil {
 	// ada.ErrLocalHeal wrapping the settle error, and a later direct rx.Lookup short-circuits on
 	// OutboxApplied without backfilling DecisionSettled.
 	t.Run("partial_commit_decision_settle_failure_not_backfilled", func(t *testing.T) {
-		lp := adaptertest.StartLoopbackPort(t, "ada-heal-b", "heal-token-b")
+		lp := loopbacktest.StartLoopbackPort(t, "ada-heal-b", "heal-token-b")
 		proj := lp.CreateRepairableSlot(t, "task-heal-b", "deliv-heal-b", "loss_heal_b")
 		cp := adaptertest.NewCountingReviewPort(lp.Client)
 
@@ -793,7 +794,7 @@ END;`); err != nil {
 
 func TestNectereContractPagedSourceReviewSnapshotAndUnauthorized(t *testing.T) {
 	ctx := t.Context()
-	lp := adaptertest.StartLoopbackPort(t, "ada-paged-port", "paged-token")
+	lp := loopbacktest.StartLoopbackPort(t, "ada-paged-port", "paged-token")
 	_ = lp.CreateRepairableSlot(t, "task-snap-a", "deliv-sa", "loss_sa")
 	_ = lp.CreateRepairableSlot(t, "task-snap-b", "deliv-sb", "loss_sb")
 

@@ -4,13 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http/httptest"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/WillBeebe/ada"
 	adanectere "github.com/WillBeebe/ada/adapters/nectere"
+	"github.com/WillBeebe/ada/adapters/nectere/internal/loopbacktest"
 	evnectere "github.com/WillBeebe/eventum/adapter/nectere"
 	"github.com/WillBeebe/mater"
 	"github.com/WillBeebe/mater/effect"
@@ -67,7 +67,6 @@ func waitSlots(t *testing.T, store *ada.DurableStore, want int) {
 func TestNectereEndToEndTurnLoopOutboxAndReviewPortHTTPCrashRecovery(t *testing.T) {
 	dir := t.TempDir()
 	outboxPath := filepath.Join(dir, "turnloop_outbox.db")
-	hostDir := filepath.Join(dir, "nectere-host")
 	obDir := filepath.Join(dir, "ada-obligation")
 	memDir1 := filepath.Join(dir, "ada-memory-1")
 	memDir2 := filepath.Join(dir, "ada-memory-2")
@@ -77,51 +76,14 @@ func TestNectereEndToEndTurnLoopOutboxAndReviewPortHTTPCrashRecovery(t *testing.
 		principal = "ada-nectere-adapter"
 	)
 
-	// Boot Nectere's real swarm.Manager + HTTP /api/review-port/* Watch & Repair Port.
-	host, err := turnloopapi.OpenReviewHost(hostDir)
-	if err != nil {
-		t.Fatalf("turnloopapi.OpenReviewHost(%q) failed: %v", hostDir, err)
-	}
-	defer func() { _ = host.Close() }()
+	// Boot Nectere's real swarm.Manager + authenticated HTTP /api/review-port/* Watch & Repair Port via A05 loopbacktest.
+	lp := loopbacktest.StartLoopbackPort(t, principal, bearer)
+	sw := lp.Swarm
+	swarmID := lp.SwarmID
+	httpPort := lp.Client
 
-	sw, err := host.InitLocalSwarm(t.Context(), "Ada Nectere E2E", "Verify real TurnLoop outbox + real ReviewPort")
-	if err != nil {
-		t.Fatalf("InitLocalSwarm() failed: %v", err)
-	}
-	swarmID := sw.SwarmID
-
-	slot1Proj, err := host.CreateRepairableSlot(t.Context(), swarmID, "task-verify-1", "deliverable-1", "process_crashed_1")
-	if err != nil {
-		t.Fatalf("CreateRepairableSlot(task-verify-1) failed: %v", err)
-	}
-	slot2Proj, err := host.CreateRepairableSlot(t.Context(), swarmID, "task-verify-2", "deliverable-2", "process_crashed_2")
-	if err != nil {
-		t.Fatalf("CreateRepairableSlot(task-verify-2) failed: %v", err)
-	}
-
-	handler, closeSrv, err := host.NewHTTPHandler(bearer, map[string][]string{principal: {swarmID}})
-	if err != nil {
-		t.Fatalf("NewHTTPHandler() failed: %v", err)
-	}
-	defer closeSrv()
-
-	ts := httptest.NewServer(handler)
-	defer ts.Close()
-
-	httpPort, err := evnectere.NewHTTPReviewClient(evnectere.HTTPReviewConfig{
-		BaseURL:         ts.URL,
-		BearerToken:     bearer,
-		CallerPrincipal: principal,
-		HTTPClient:      ts.Client(),
-	})
-	if err != nil {
-		t.Fatalf("NewHTTPReviewClient() failed: %v", err)
-	}
-
-	caps, err := httpPort.ReviewCapabilities(t.Context())
-	if err != nil || !caps.CanObserve() || !caps.CanRepair() {
-		t.Fatalf("ReviewCapabilities() = (%+v, %v), want CanObserve && CanRepair", caps, err)
-	}
+	slot1Proj := lp.CreateRepairableSlot(t, "task-verify-1", "deliverable-1", "process_crashed_1")
+	slot2Proj := lp.CreateRepairableSlot(t, "task-verify-2", "deliverable-2", "process_crashed_2")
 
 	scope := mater.Scope{Tenant: "catena", Application: "ada-nectere-e2e", Subject: swarmID, Kind: mater.Obligation}
 	manifest := testManifest(scope)
@@ -545,32 +507,8 @@ func TestNectereNonDedupUncertainHoldsAndUnauthorizedPortFailsClosed(t *testing.
 	}
 
 	// Verify unauthorized HTTPReviewClient fails closed against Nectere's real HTTP server.
-	host, err := turnloopapi.OpenReviewHost(filepath.Join(dir, "nectere-auth-host"))
-	if err != nil {
-		t.Fatalf("turnloopapi.OpenReviewHost() failed: %v", err)
-	}
-	defer func() { _ = host.Close() }()
-	sw, err := host.InitLocalSwarm(t.Context(), "Auth Test", "Verify fail-closed bearer and principal checks")
-	if err != nil {
-		t.Fatalf("InitLocalSwarm() failed: %v", err)
-	}
-	handler, closeSrv, err := host.NewHTTPHandler("expected-secret", map[string][]string{"allowed-caller": {sw.SwarmID}})
-	if err != nil {
-		t.Fatalf("NewHTTPHandler() failed: %v", err)
-	}
-	defer closeSrv()
-	ts := httptest.NewServer(handler)
-	defer ts.Close()
-
-	badClient, err := evnectere.NewHTTPReviewClient(evnectere.HTTPReviewConfig{
-		BaseURL:         ts.URL,
-		BearerToken:     "wrong-secret",
-		CallerPrincipal: "allowed-caller",
-		HTTPClient:      ts.Client(),
-	})
-	if err != nil {
-		t.Fatalf("NewHTTPReviewClient() failed: %v", err)
-	}
+	lp := loopbacktest.StartLoopbackPort(t, "allowed-caller", "expected-secret")
+	badClient := lp.NewUnauthorizedClient(t, "wrong-secret")
 	if _, err := badClient.ReviewCapabilities(t.Context()); err == nil {
 		t.Errorf("badClient.ReviewCapabilities() = nil error, want unauthorized error")
 	}

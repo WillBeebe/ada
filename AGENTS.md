@@ -1,6 +1,6 @@
 # AGENTS.md — `ada`
 
-Ada (`github.com/WillBeebe/ada`, versioned on `main`, tagged `v0.2.0`) is Catena's runnable Go Mater host combining **Projection** scopes (`mater/projection.View[I,O]`, pinned Memoria room watcher, and rebuildable `mater/memory` release readings), a durable **Obligation** host (`BudgetLedger.Snapshot/Restore`, direct `mater/effect.Recover` + optional `effect.ShadowRecorder`), full 53-check `mater/contracttest` conformance, and live local adapters for **Eventum** (`eventum/reviewwatch`) and **Nectere** (`nectere/v2/turnloopapi`). See `README.md` and `MEMORY.md`.
+Ada (`github.com/WillBeebe/ada`) is Catena's runnable Go Mater host combining **Projection** scopes (`mater/projection.View[I,O]`, pinned Memoria room watcher, and rebuildable `mater/memory` release readings), a durable **Obligation** host (`BudgetLedger.Snapshot/Restore`, direct `mater/effect.Recover` + optional `effect.ShadowRecorder`), Sui inspection (`self/`), Tatrix experiment supervision (`tatrix/`), and full 53-check `mater/contracttest` conformance. Root `ada` is headless core with zero `nectere/*` or `ada-conversation` dependencies; optional capabilities live in separate nested modules `conversation` (`AV`), `adapters/nectere` (`AN`), `adapters/self/operational/nectere` (`AO`), and `bundle` (`AF`), alongside `adapters/self/sharedstore/pgwirecas`. See `README.md`, `docs/profiles-and-migration.md`, and `MEMORY.md`.
 
 ## Language & Tooling Policy (Go + Fari Only — No New Python)
 
@@ -15,12 +15,18 @@ Ada (`github.com/WillBeebe/ada`, versioned on `main`, tagged `v0.2.0`) is Catena
 
 ## Build & Verification
 
-Run from `ada/` (with sibling `../mater`, `../memoria`, `../eventum`, and `../nectere` checkouts present):
+Run from `ada/` (standalone core targets require **no** sibling checkouts or optional module directories; never commit `go.work` or `replace` directives):
 
 ```sh
-GOWORK=off GOPROXY=off make verify
+GOWORK=off GOPROXY=off make verify          # alias of verify-core (vet, test-race, verify-pgwirecas)
 GOWORK=off GOPROXY=off make conformance
-GOWORK=off GOPROXY=off make adapters
+GOWORK=off GOPROXY=off make build-core      # writes dist/core/ada
 GOWORK=off GOPROXY=off make demo
 GOWORK=off GOPROXY=off make wake
+
+# Optional nested modules & cross-repo integration (uses disposable external go.work;
+# pass NECTERE_DIR=../nectere for untagged local staging prior to P01/P02):
+make build-profiles NECTERE_DIR=../nectere  # writes dist/{core,voice,bridge,full}/ada
+make adapters NECTERE_DIR=../nectere
+make verify-integrations NECTERE_DIR=../nectere
 ```

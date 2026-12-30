@@ -2973,8 +2973,9 @@ func TestQ2MultiprocC21AuthorityInvarianceAndPackageExclusion(t *testing.T) {
 	}
 
 	// 4. Static AST + transitive `go list -deps` package-graph exclusion over
-	//    ada/self/... and ada/cmd/ada/...:
-	//    - ZERO direct or transitive production dependencies on sharedstore or pgwire.
+	//    ada/self/..., ada/cmd/ada/..., and ada/internal/adacli/...:
+	//    - ZERO direct or transitive production dependencies on sharedstore, pgwire,
+	//      mater/checkpoint, or fencedstaging.
 	//    - Among *_test.go files, ONLY the frozen Q0 xtest self/q0_conformance_test.go
 	//      (which asserts sharedstore.ErrDisabled) is an allowed direct import.
 	adaRoot, err := filepath.Abs(filepath.Join("..", "..", "..", ".."))
@@ -2984,7 +2985,7 @@ func TestQ2MultiprocC21AuthorityInvarianceAndPackageExclusion(t *testing.T) {
 	fset := token.NewFileSet()
 	var prodViolations []string
 	var testImports []string
-	for _, sub := range []string{"self", filepath.Join("cmd", "ada")} {
+	for _, sub := range []string{"self", filepath.Join("cmd", "ada"), filepath.Join("internal", "adacli")} {
 		root := filepath.Join(adaRoot, sub)
 		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, werr error) error {
 			if werr != nil {
@@ -3001,7 +3002,7 @@ func TestQ2MultiprocC21AuthorityInvarianceAndPackageExclusion(t *testing.T) {
 			rel = filepath.ToSlash(rel)
 			for _, imp := range f.Imports {
 				ip := strings.Trim(imp.Path.Value, `"`)
-				if strings.Contains(ip, "adapters/self/sharedstore") || strings.Contains(ip, "pgwire") {
+				if strings.Contains(ip, "adapters/self/sharedstore") || strings.Contains(ip, "pgwire") || strings.Contains(ip, "mater/checkpoint") || strings.Contains(ip, "fencedstaging") {
 					if strings.HasSuffix(d.Name(), "_test.go") {
 						testImports = append(testImports, rel+" -> "+ip)
 					} else {
@@ -3024,7 +3025,7 @@ func TestQ2MultiprocC21AuthorityInvarianceAndPackageExclusion(t *testing.T) {
 		t.Fatalf("C21 unexpected test imports of sharedstore/pgwire in self/cmd: got %v, want %v", testImports, allowedTestException)
 	}
 	// Offline transitive production dependency closure check (`go list -mod=readonly -deps`).
-	depsCmd := exec.Command("go", "list", "-mod=readonly", "-deps", "./self/...", "./cmd/ada/...")
+	depsCmd := exec.Command("go", "list", "-mod=readonly", "-deps", "./self/...", "./cmd/ada/...", "./internal/adacli/...")
 	depsCmd.Dir = adaRoot
 	depsCmd.Env = q2WithEnvOverrides(os.Environ(), "GOWORK=off", "GOPROXY=off")
 	depsOut, err := depsCmd.CombinedOutput()
@@ -3039,7 +3040,7 @@ func TestQ2MultiprocC21AuthorityInvarianceAndPackageExclusion(t *testing.T) {
 			continue
 		}
 		depCount++
-		if strings.Contains(pkg, "adapters/self/sharedstore") || strings.Contains(pkg, "pgwire") {
+		if strings.Contains(pkg, "adapters/self/sharedstore") || strings.Contains(pkg, "pgwire") || strings.Contains(pkg, "mater/checkpoint") || strings.Contains(pkg, "fencedstaging") {
 			transitiveViolations = append(transitiveViolations, pkg)
 		}
 	}

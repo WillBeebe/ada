@@ -822,10 +822,10 @@ func TestQ1IndependentQualification(t *testing.T) {
 			t.Fatalf("disabled/sharedstore host touched collaborators")
 		}
 		// Static AST verification across ALL Go files (production AND *_test.go) in
-		// ada/self/... and ada/cmd/ada/...:
-		//   - Production files in self/... and cmd/ada/...: zero sharedstore imports;
+		// ada/self/..., ada/cmd/ada/..., and ada/internal/adacli/...:
+		//   - Production files in self/..., cmd/ada/..., and internal/adacli/...: zero sharedstore/checkpoint/fencedstaging imports;
 		//     production files in self/...: zero adapters/self imports.
-		//   - Test files (*_test.go) in self/... and cmd/ada/...: zero sharedstore
+		//   - Test files (*_test.go) in self/..., cmd/ada/..., and internal/adacli/...: zero sharedstore/checkpoint/fencedstaging
 		//     imports except the single pre-existing frozen Q0 external test file
 		//     self/q0_conformance_test.go (package self_test, locked by
 		//     i1_frozen_manifest.sha256, asserting sharedstore.ErrDisabled).
@@ -835,7 +835,7 @@ func TestQ1IndependentQualification(t *testing.T) {
 		}
 		fset := token.NewFileSet()
 		var frozenQ0SharedStoreTests []string
-		for _, sub := range []string{"self", "cmd/ada"} {
+		for _, sub := range []string{"self", "cmd/ada", "internal/adacli"} {
 			err := filepath.WalkDir(filepath.Join(adaRoot, sub), func(p string, d fs.DirEntry, werr error) error {
 				if werr != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".go") {
 					return werr
@@ -852,6 +852,9 @@ func TestQ1IndependentQualification(t *testing.T) {
 				}
 				for _, imp := range pf.Imports {
 					v, _ := strconv.Unquote(imp.Path.Value)
+					if strings.Contains(v, "mater/checkpoint") || strings.Contains(v, "fencedstaging") {
+						t.Errorf("file %s imports forbidden checkpoint package %q", rel, v)
+					}
 					if strings.Contains(v, "sharedstore") {
 						if !isTest {
 							t.Errorf("production file %s imports forbidden sharedstore %q", rel, v)

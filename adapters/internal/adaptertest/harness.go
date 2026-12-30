@@ -1,12 +1,12 @@
-// Package adaptertest provides a shared differential contract harness over real
-// temporary WAL SQLite stores and authenticated loopback TurnLoop ReviewPort
-// servers for Catena Ada adapters.
+// Package adaptertest provides a shared differential contract harness and pure
+// deterministic helpers over real temporary stores for Catena Ada adapters.
+// Live Nectere ReviewHost loopback helpers live in
+// adapters/nectere/internal/loopbacktest so root Ada keeps zero nectere imports.
 package adaptertest
 
 import (
 	"context"
 	"errors"
-	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,7 +16,6 @@ import (
 	evnectere "github.com/WillBeebe/eventum/adapter/nectere"
 	evcontract "github.com/WillBeebe/eventum/contract"
 	"github.com/WillBeebe/mater"
-	"github.com/WillBeebe/nectere/v2/turnloopapi"
 )
 
 // FixedClock is a thread-safe deterministic Eventum clock for tests.
@@ -49,98 +48,15 @@ func (c *FixedClock) Advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
-// LoopbackPort owns a live Nectere ReviewHost and authenticated httptest server.
-type LoopbackPort struct {
-	Host      *turnloopapi.ReviewHost
-	Swarm     turnloopapi.LocalSwarm
-	SwarmID   string
-	Principal string
-	Bearer    string
-	Server    *httptest.Server
-	Client    evnectere.ReviewPort
-}
-
-// StartLoopbackPort boots a real temporary Nectere swarm manager + authenticated
-// HTTP Watch & Repair Port on loopback and registers cleanup on t.
-func StartLoopbackPort(t *testing.T, principal, bearer string) *LoopbackPort {
-	t.Helper()
-	if principal == "" {
-		principal = "ada-contract-adapter"
-	}
-	if bearer == "" {
-		bearer = "ada-contract-bearer"
-	}
-	host, err := turnloopapi.OpenReviewHost(t.TempDir())
-	if err != nil {
-		t.Fatalf("adaptertest: OpenReviewHost failed: %v", err)
-	}
-	sw, err := host.InitLocalSwarm(t.Context(), "Ada Contract Test", "Differential adapter contract verification")
-	if err != nil {
-		_ = host.Close()
-		t.Fatalf("adaptertest: InitLocalSwarm failed: %v", err)
-	}
-	handler, closeSrv, err := host.NewHTTPHandler(bearer, map[string][]string{principal: {sw.SwarmID}})
-	if err != nil {
-		_ = host.Close()
-		t.Fatalf("adaptertest: NewHTTPHandler failed: %v", err)
-	}
-	ts := httptest.NewServer(handler)
-	t.Cleanup(func() {
-		ts.Close()
-		closeSrv()
-		_ = host.Close()
-	})
-	client, err := evnectere.NewHTTPReviewClient(evnectere.HTTPReviewConfig{
-		BaseURL:         ts.URL,
-		BearerToken:     bearer,
-		CallerPrincipal: principal,
-		HTTPClient:      ts.Client(),
-	})
-	if err != nil {
-		t.Fatalf("adaptertest: NewHTTPReviewClient failed: %v", err)
-	}
-	caps, err := client.ReviewCapabilities(t.Context())
-	if err != nil || !caps.CanObserve() || !caps.CanRepair() {
-		t.Fatalf("adaptertest: ReviewCapabilities = (%+v, %v), want CanObserve && CanRepair", caps, err)
-	}
-	return &LoopbackPort{
-		Host:      host,
-		Swarm:     sw,
-		SwarmID:   sw.SwarmID,
-		Principal: principal,
-		Bearer:    bearer,
-		Server:    ts,
-		Client:    client,
-	}
-}
-
-// CreateRepairableSlot seeds a real pending witness slot with confirmed terminal
-// assignment loss on the loopback ReviewHost.
-func (p *LoopbackPort) CreateRepairableSlot(t *testing.T, taskName, deliverable, lossReason string) evnectere.ReviewSlotProjection {
-	t.Helper()
-	proj, err := p.Host.CreateRepairableSlot(t.Context(), p.SwarmID, taskName, deliverable, lossReason)
-	if err != nil {
-		t.Fatalf("adaptertest: CreateRepairableSlot(%q) failed: %v", taskName, err)
-	}
-	return proj
-}
-
-// NewUnauthorizedClient returns an HTTPReviewClient configured with an invalid bearer token.
-func (p *LoopbackPort) NewUnauthorizedClient(t *testing.T, badBearer string) evnectere.ReviewPort {
-	t.Helper()
-	if badBearer == "" || badBearer == p.Bearer {
-		badBearer = p.Bearer + "-invalid"
-	}
-	client, err := evnectere.NewHTTPReviewClient(evnectere.HTTPReviewConfig{
-		BaseURL:         p.Server.URL,
-		BearerToken:     badBearer,
-		CallerPrincipal: p.Principal,
-		HTTPClient:      p.Server.Client(),
-	})
-	if err != nil {
-		t.Fatalf("adaptertest: NewHTTPReviewClient(unauth) failed: %v", err)
-	}
-	return client
+// LoopbackHandle abstracts an authenticated loopback ReviewPort host seeded
+// with repairable witness slots so the shared crash-recovery contract suite
+// stays in root Ada without importing github.com/WillBeebe/nectere/v2/turnloopapi.
+type LoopbackHandle struct {
+	SwarmID               string
+	Principal             string
+	Client                evnectere.ReviewPort
+	CreateRepairableSlot  func(t *testing.T, taskName, deliverable, lossReason string) evnectere.ReviewSlotProjection
+	NewUnauthorizedClient func(t *testing.T, badBearer string) evnectere.ReviewPort
 }
 
 // CountingReviewPort wraps an evnectere.ReviewPort to count invocations and

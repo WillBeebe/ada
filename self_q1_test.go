@@ -521,29 +521,34 @@ func TestQ1MemoryHostSelfViewRevocationAndGoListS9Exclusion(t *testing.T) {
 	}
 
 	// 1b. Authoritative go list check confirming:
-	//   - Zero sharedstore in production Imports/Deps and internal TestImports of ./self/... and ./cmd/ada/...
-	//   - Zero sharedstore in XTestImports or -test Deps of ./cmd/ada/... and ./self/internal/...
+	//   - Zero sharedstore/mater/checkpoint/fencedstaging in production Imports/Deps and internal TestImports of ./self/..., ./cmd/ada/..., and ./internal/adacli/...
+	//   - Zero sharedstore/mater/checkpoint/fencedstaging in XTestImports or -test Deps of ./cmd/ada/..., ./internal/adacli/..., and ./self/internal/...
 	//   - In ./self (package self_test), only the single frozen Q0 file self/q0_conformance_test.go
 	//     may appear in XTestImports (verified via AST in Q1_FailClosed_And_S9_Exclusion).
-	cmdProd := exec.CommandContext(ctx, "go", "list", "-mod=readonly", "-f", "{{.ImportPath}} | Imports={{.Imports}} | TestImports={{.TestImports}} | Deps={{.Deps}}", "./self/...", "./cmd/ada/...")
+	cmdProd := exec.CommandContext(ctx, "go", "list", "-mod=readonly", "-f", "{{.ImportPath}} | Imports={{.Imports}} | TestImports={{.TestImports}} | Deps={{.Deps}}", "./self/...", "./cmd/ada/...", "./internal/adacli/...")
 	cmdProd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off")
 	outProd, err := cmdProd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("go list prod/internal-test deps failed: %v\n%s", err, outProd)
 	}
 	for _, line := range strings.Split(string(outProd), "\n") {
-		if strings.Contains(strings.ToLower(line), "sharedstore") {
-			t.Fatalf("S9 exclusion violated in production or internal-test deps: %s", line)
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "sharedstore") || strings.Contains(lower, "mater/checkpoint") || strings.Contains(lower, "fencedstaging") {
+			t.Fatalf("S9/checkpoint exclusion violated in production or internal-test deps: %s", line)
 		}
 	}
-	cmdTest := exec.CommandContext(ctx, "go", "list", "-mod=readonly", "-test", "-f", "{{.ImportPath}}: {{.Imports}} {{.Deps}}", "./self/...", "./cmd/ada/...")
+	cmdTest := exec.CommandContext(ctx, "go", "list", "-mod=readonly", "-test", "-f", "{{.ImportPath}}: {{.Imports}} {{.Deps}}", "./self/...", "./cmd/ada/...", "./internal/adacli/...")
 	cmdTest.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off")
 	outTest, err := cmdTest.CombinedOutput()
 	if err != nil {
 		t.Fatalf("go list -test deps failed: %v\n%s", err, outTest)
 	}
 	for _, line := range strings.Split(strings.TrimSpace(string(outTest)), "\n") {
-		if !strings.Contains(strings.ToLower(line), "sharedstore") {
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "mater/checkpoint") || strings.Contains(lower, "fencedstaging") {
+			t.Fatalf("unexpected checkpoint/fencedstaging test dependency: %s", line)
+		}
+		if !strings.Contains(lower, "sharedstore") {
 			continue
 		}
 		// Only the external test binary/package of github.com/WillBeebe/ada/self

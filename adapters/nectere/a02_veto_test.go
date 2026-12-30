@@ -16,6 +16,7 @@ import (
 	"github.com/WillBeebe/ada"
 	"github.com/WillBeebe/ada/adapters/internal/adaptertest"
 	adanectere "github.com/WillBeebe/ada/adapters/nectere"
+	"github.com/WillBeebe/ada/adapters/nectere/internal/loopbacktest"
 	evnectere "github.com/WillBeebe/eventum/adapter/nectere"
 	"github.com/WillBeebe/mater"
 	"github.com/WillBeebe/mater/effect"
@@ -217,7 +218,7 @@ func TestA02DualVetoMatrixAndBoundaryValidation(t *testing.T) {
 		bearer    = "nec-a02-ephemeral-token"
 		maxAge    = 20 * time.Second
 	)
-	lp := adaptertest.StartLoopbackPort(t, principal, bearer)
+	lp := loopbacktest.StartLoopbackPort(t, principal, bearer)
 	cp := adaptertest.NewCountingReviewPort(lp.Client)
 	unauth401 := adaptertest.NewCountingReviewPort(lp.NewUnauthorizedClient(t, bearer+"-bad"))
 	forbidClient, err := evnectere.NewHTTPReviewClient(evnectere.HTTPReviewConfig{
@@ -572,7 +573,7 @@ func TestA02OneSideOfflineAndRecovery(t *testing.T) {
 		principal = "ada-nec-off"
 		bearer    = "nec-off-token"
 	)
-	lp := adaptertest.StartLoopbackPort(t, principal, bearer)
+	lp := loopbacktest.StartLoopbackPort(t, principal, bearer)
 	proj := lp.CreateRepairableSlot(t, "nec-offline-task", "deliv-off", "loss_off")
 
 	var return503 atomic.Bool
@@ -681,7 +682,7 @@ func TestA02EvidenceCorrectedAfterAdmissionAndLateReceipt(t *testing.T) {
 		principal = "ada-nec-corr"
 		bearer    = "nec-corr-token"
 	)
-	lp := adaptertest.StartLoopbackPort(t, principal, bearer)
+	lp := loopbacktest.StartLoopbackPort(t, principal, bearer)
 	cp := adaptertest.NewCountingReviewPort(lp.Client)
 	proj := lp.CreateRepairableSlot(t, "nec-corr-task", "deliv-corr", "loss_corr")
 	outbox, _ := turnloopapi.OpenOutboxStore(ctx, filepath.Join(t.TempDir(), "ob.db"))
@@ -960,7 +961,7 @@ func TestA02ChangeAfterEligibilityBeforeDispatchAndOwnershipFence(t *testing.T) 
 		principal = "ada-nec-chg"
 		bearer    = "nec-chg-token"
 	)
-	lp := adaptertest.StartLoopbackPort(t, principal, bearer)
+	lp := loopbacktest.StartLoopbackPort(t, principal, bearer)
 	cp := adaptertest.NewCountingReviewPort(lp.Client)
 	proj := lp.CreateRepairableSlot(t, "nec-chg-task", "deliv-chg", "loss_chg")
 	outbox, _ := turnloopapi.OpenOutboxStore(ctx, filepath.Join(t.TempDir(), "ob.db"))
@@ -1190,7 +1191,7 @@ func TestA02SendTimeAuthorityPropagationAndTargetBinding(t *testing.T) {
 		principal = "ada-nec-bind"
 		bearer    = "nec-bind-token"
 	)
-	lp := adaptertest.StartLoopbackPort(t, principal, bearer)
+	lp := loopbacktest.StartLoopbackPort(t, principal, bearer)
 	projA := lp.CreateRepairableSlot(t, "nec-bind-a", "deliv-a", "loss_a")
 	projB := lp.CreateRepairableSlot(t, "nec-bind-b", "deliv-b", "loss_b")
 	cp := adaptertest.NewCountingReviewPort(lp.Client)
@@ -1459,7 +1460,7 @@ func TestA02SendTimeFreshnessAndClockAdvance(t *testing.T) {
 		principal = "ada-nec-fresh"
 		bearer    = "nec-fresh-token"
 	)
-	lp := adaptertest.StartLoopbackPort(t, principal, bearer)
+	lp := loopbacktest.StartLoopbackPort(t, principal, bearer)
 	proj := lp.CreateRepairableSlot(t, "nec-fresh-task", "deliv-f", "loss_f")
 	cp := adaptertest.NewCountingReviewPort(lp.Client)
 	outbox, err := turnloopapi.OpenOutboxStore(ctx, filepath.Join(t.TempDir(), "nec-fresh.db"))

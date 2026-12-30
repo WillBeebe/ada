@@ -1,0 +1,210 @@
+# Standalone readonly CI (GOWORK=off) for each individual nested module:
+# AV (conversation), AN (adapters/nectere), AO (adapters/self/operational/nectere),
+# AF (bundle), and existing pgwirecas (adapters/self/sharedstore/pgwirecas).
+#
+# Each module runs as an explicit named job (not a dynamic matrix) so the
+# aggregate `nested-modules` status check cannot pass on a missing, skipped,
+# cancelled, or failed job. Before P01/P02 publish clean github.com/WillBeebe/ada
+# and github.com/WillBeebe/nectere/v2 tags and commit standalone nested go.sum
+# files, the four new optional module jobs intentionally fail closed rather than
+# silently skipping. Keep `Test` (test.yml, which has zero self-references to
+# unpublished modules) as the required check for P01 root tagging, and promote
+# `Nested Modules` to a required status check once P02 pins are committed.
+# For pre-release local workspace staging, run `make verify-integrations`.
+name: Nested Modules
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GOWORK: "off"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  av-conversation:
+    name: Module AV (conversation)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: conversation
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Go from conversation/go.mod
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: conversation/go.mod
+      - name: Verify, build, vet, and test AV standalone
+        run: |
+          set -euo pipefail
+          go mod verify
+          go mod tidy -diff
+          go build -mod=readonly ./...
+          go vet -mod=readonly ./...
+          go test -mod=readonly -race -shuffle=on -count=1 ./...
+
+  an-adapters-nectere:
+    name: Module AN (adapters/nectere)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: adapters/nectere
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Go from adapters/nectere/go.mod
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: adapters/nectere/go.mod
+      - name: Verify, build, vet, and test AN standalone
+        run: |
+          set -euo pipefail
+          go mod verify
+          go mod tidy -diff
+          go build -mod=readonly ./...
+          go vet -mod=readonly ./...
+          go test -mod=readonly -race -shuffle=on -count=1 ./...
+
+  ao-operational-nectere:
+    name: Module AO (adapters/self/operational/nectere)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: adapters/self/operational/nectere
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Go from adapters/self/operational/nectere/go.mod
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: adapters/self/operational/nectere/go.mod
+      - name: Verify, build, vet, and test AO standalone
+        run: |
+          set -euo pipefail
+          go mod verify
+          go mod tidy -diff
+          go build -mod=readonly ./...
+          go vet -mod=readonly ./...
+          go test -mod=readonly -race -shuffle=on -count=1 ./...
+
+  af-bundle:
+    name: Module AF (bundle)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: bundle
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Go from bundle/go.mod
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: bundle/go.mod
+      - name: Verify, build, vet, and test AF standalone
+        run: |
+          set -euo pipefail
+          go mod verify
+          go mod tidy -diff
+          b="$(mktemp -d)"
+          trap 'rm -rf "$b"' EXIT
+          go build -mod=readonly -o "$b/" ./...
+          go vet -mod=readonly ./...
+          go test -mod=readonly -race -shuffle=on -count=1 ./...
+
+  pgwirecas:
+    name: Module pgwirecas (adapters/self/sharedstore/pgwirecas)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+        working-directory: adapters/self/sharedstore/pgwirecas
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Go from pgwirecas/go.mod
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: adapters/self/sharedstore/pgwirecas/go.mod
+      - name: Verify, build, vet, and test pgwirecas standalone
+        run: |
+          set -euo pipefail
+          go mod verify
+          go mod tidy -diff
+          go build -mod=readonly ./...
+          go vet -mod=readonly ./...
+          go test -mod=readonly -race -shuffle=on -count=1 ./...
+
+  nested-modules:
+    name: Nested Modules
+    needs: [av-conversation, an-adapters-nectere, ao-operational-nectere, af-bundle, pgwirecas]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - name: Verify all nested module jobs succeeded
+        env:
+          RES_AV: ${{ needs.av-conversation.result }}
+          RES_AN: ${{ needs.an-adapters-nectere.result }}
+          RES_AO: ${{ needs.ao-operational-nectere.result }}
+          RES_AF: ${{ needs.af-bundle.result }}
+          RES_PGWIRECAS: ${{ needs.pgwirecas.result }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for pair in \
+            "av-conversation:${RES_AV}" \
+            "an-adapters-nectere:${RES_AN}" \
+            "ao-operational-nectere:${RES_AO}" \
+            "af-bundle:${RES_AF}" \
+            "pgwirecas:${RES_PGWIRECAS}"; do
+            name="${pair%%:*}"
+            res="${pair#*:}"
+            echo "${name}: ${res:-<missing>}"
+            if [[ "$res" != "success" ]]; then
+              echo "::error::Required nested module job '${name}' did not succeed (result=${res:-<missing>})"
+              failed=1
+            fi
+          done
+          exit "$failed"

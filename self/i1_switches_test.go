@@ -220,14 +220,15 @@ func i1Binding(aud self.Audience, prof self.ReadingProfile, gen self.Generation,
 }
 
 // TestI1StaticImportBoundaries (C21) verifies production ada/self never imports
-// ada/adapters/self or sharedstore, and production ada/cmd/ada never imports sharedstore.
+// ada/adapters/self or sharedstore, and production ada/cmd/ada and
+// ada/internal/adacli never import sharedstore, mater/checkpoint, or fencedstaging.
 func TestI1StaticImportBoundaries(t *testing.T) {
 	adaRoot, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
 	}
 	fset := token.NewFileSet()
-	for _, sub := range []string{"self", "cmd/ada"} {
+	for _, sub := range []string{"self", "cmd/ada", "internal/adacli"} {
 		dir := filepath.Join(adaRoot, sub)
 		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, werr error) error {
 			if werr != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
@@ -242,8 +243,8 @@ func TestI1StaticImportBoundaries(t *testing.T) {
 				if uerr != nil {
 					continue
 				}
-				if strings.Contains(imp, "sharedstore") {
-					t.Errorf("%s imports forbidden sharedstore %q", path, imp)
+				if strings.Contains(imp, "sharedstore") || strings.Contains(imp, "mater/checkpoint") || strings.Contains(imp, "fencedstaging") {
+					t.Errorf("%s imports forbidden sharedstore/checkpoint package %q", path, imp)
 				}
 				if sub == "self" && strings.HasPrefix(imp, "github.com/WillBeebe/ada/adapters/self") {
 					t.Errorf("%s imports forbidden adapter %q", path, imp)

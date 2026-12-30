@@ -19,6 +19,7 @@ import (
 	"github.com/WillBeebe/ada/adapters/internal/adaptertest"
 	"github.com/WillBeebe/ada/adapters/internal/delivery"
 	adanectere "github.com/WillBeebe/ada/adapters/nectere"
+	"github.com/WillBeebe/ada/adapters/nectere/internal/loopbacktest"
 	evnectere "github.com/WillBeebe/eventum/adapter/nectere"
 	"github.com/WillBeebe/mater/memory"
 	"github.com/WillBeebe/nectere/v2/turnloopapi"
@@ -220,7 +221,7 @@ func TestNectereSnapshotSourceMutationEquivalence(t *testing.T) {
 		}
 
 		// Also verify ReviewPort.SnapshotCalls() executes strictly once at PageSize=1.
-		lp := adaptertest.StartLoopbackPort(t, "ada-mat-port", "mat-token")
+		lp := loopbacktest.StartLoopbackPort(t, "ada-mat-port", "mat-token")
 		_ = lp.CreateRepairableSlot(t, "task-mat-1", "deliv-1", "loss-1")
 		_, st, _ := openSeeded(t, lp.SwarmID, 12, 4, true)
 		cp := adaptertest.NewCountingReviewPort(lp.Client)
@@ -388,7 +389,7 @@ func TestNectereSnapshotSessionContractsAndProducerGap(t *testing.T) {
 	entry := memory.SourceEntry{SourceID: "src-c", Placement: "local", Lineage: "lin", Role: memory.RolePrimary, Writer: "nectere", Required: true}
 
 	// 1. Fail closed when ReviewPort is set without SwarmID (prevents silent SnapshotReviews skip).
-	lp := adaptertest.StartLoopbackPort(t, "ada-gap", "gap-token")
+	lp := loopbacktest.StartLoopbackPort(t, "ada-gap", "gap-token")
 	if _, err := adanectere.NewPagedSource(adanectere.PagedSourceConfig{
 		ReviewPort: lp.Client, Audience: aud,
 	}); err == nil {

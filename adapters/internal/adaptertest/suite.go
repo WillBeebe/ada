@@ -91,8 +91,10 @@ type Target struct {
 	SeedPagedStore func(t *testing.T, storePath, swarmID string) (total int, openRecordKey string, closeOpen func(t *testing.T))
 }
 
-// RunContractSuite executes the full 6-part differential contract suite over
-// real temporary WAL SQLite stores and authenticated loopback ReviewPort hosts.
+// RunContractSuite executes the 5 store-local/stub-port parts of the shared
+// differential contract suite without requiring a live Nectere ReviewHost.
+// Call RunObligationHostCrashRecovery (or loopbacktest.RunContractSuite) to
+// execute the 6th live ReviewHost crash-recovery section.
 func RunContractSuite(t *testing.T, target Target) {
 	t.Helper()
 	if target.OpenReceiver == nil || target.MakePayload == nil || target.NewNilStoreReceiver == nil {
@@ -111,11 +113,24 @@ func RunContractSuite(t *testing.T, target Target) {
 	t.Run("PortOutcomesAndUnknownEffect", func(t *testing.T) {
 		runPortOutcomesAndUnknownEffect(t, target)
 	})
-	t.Run("ObligationHostCrashRecovery", func(t *testing.T) {
-		runObligationHostCrashRecovery(t, target)
-	})
 	t.Run("PagedSourceReadOnly", func(t *testing.T) {
 		runPagedSourceReadOnly(t, target)
+	})
+}
+
+// RunObligationHostCrashRecovery executes the live loopback ReviewPort crash-
+// recovery section of the shared differential contract suite using startPort
+// (supplied by adapters/nectere/internal/loopbacktest).
+func RunObligationHostCrashRecovery(t *testing.T, target Target, startPort func(t *testing.T, principal, bearer string) LoopbackHandle) {
+	t.Helper()
+	if target.OpenReceiver == nil || target.MakePayload == nil || target.NewNilStoreReceiver == nil {
+		t.Fatal("adaptertest.RunObligationHostCrashRecovery: NewNilStoreReceiver, OpenReceiver, and MakePayload are required")
+	}
+	if startPort == nil {
+		t.Fatal("adaptertest.RunObligationHostCrashRecovery: startPort is required")
+	}
+	t.Run("ObligationHostCrashRecovery", func(t *testing.T) {
+		runObligationHostCrashRecovery(t, target, startPort)
 	})
 }
 
@@ -546,13 +561,13 @@ func runPortOutcomesAndUnknownEffect(t *testing.T, target Target) {
 	})
 }
 
-func runObligationHostCrashRecovery(t *testing.T, target Target) {
+func runObligationHostCrashRecovery(t *testing.T, target Target, startPort func(t *testing.T, principal, bearer string) LoopbackHandle) {
 	ctx := t.Context()
 	gate := FinalizedGate(t)
 
 	// (a) Missing row Lookup (with and without live loopback port) + unauthorized bearer fail-closed.
 	t.Run("missing_and_unauthorized", func(t *testing.T) {
-		lp := StartLoopbackPort(t, "ada-contract-adapter", "contract-token")
+		lp := startPort(t, "ada-contract-adapter", "contract-token")
 		swarmID := lp.SwarmID
 		dbPath := filepath.Join(t.TempDir(), "miss.db")
 		rxNoPort, closeNoPort := target.OpenReceiver(t, ReceiverOptions{
@@ -601,7 +616,7 @@ func runObligationHostCrashRecovery(t *testing.T, target Target) {
 
 	// (b) Ada AfterMarkSending crash -> ProvenAbsent -> RetrySame -> single SlotApplied (1 port call).
 	t.Run("after_mark_sending", func(t *testing.T) {
-		lp := StartLoopbackPort(t, "ada-contract-adapter", "contract-token")
+		lp := startPort(t, "ada-contract-adapter", "contract-token")
 		swarmID := lp.SwarmID
 		scope := mater.Scope{Tenant: "catena", Application: "contract-crash", Subject: swarmID, Kind: mater.Obligation}
 		manifest := TestManifest(scope)
@@ -674,7 +689,7 @@ func runObligationHostCrashRecovery(t *testing.T, target Target) {
 
 	// (c) FaultBeforePort -> pre-port standalone Lookup check + live loopback recovery (1 port call).
 	t.Run("fault_before_port", func(t *testing.T) {
-		lp := StartLoopbackPort(t, "ada-contract-adapter", "contract-token")
+		lp := startPort(t, "ada-contract-adapter", "contract-token")
 		swarmID := lp.SwarmID
 		scope := mater.Scope{Tenant: "catena", Application: "contract-crash", Subject: swarmID, Kind: mater.Obligation}
 		manifest := TestManifest(scope)
@@ -747,7 +762,7 @@ func runObligationHostCrashRecovery(t *testing.T, target Target) {
 
 	// (d) FaultAfterPort -> remote loopback committed, local unpersisted -> Lookup heals with 0 duplicate port calls.
 	t.Run("fault_after_port_heals_locally", func(t *testing.T) {
-		lp := StartLoopbackPort(t, "ada-contract-adapter", "contract-token")
+		lp := startPort(t, "ada-contract-adapter", "contract-token")
 		swarmID := lp.SwarmID
 		scope := mater.Scope{Tenant: "catena", Application: "contract-crash", Subject: swarmID, Kind: mater.Obligation}
 		manifest := TestManifest(scope)
@@ -828,7 +843,7 @@ func runObligationHostCrashRecovery(t *testing.T, target Target) {
 
 	// (e) Ada AfterSendBeforeSettle crash -> local WAL already committed -> settles with 0 executions and port==nil.
 	t.Run("after_send_before_settle", func(t *testing.T) {
-		lp := StartLoopbackPort(t, "ada-contract-adapter", "contract-token")
+		lp := startPort(t, "ada-contract-adapter", "contract-token")
 		swarmID := lp.SwarmID
 		scope := mater.Scope{Tenant: "catena", Application: "contract-crash", Subject: swarmID, Kind: mater.Obligation}
 		manifest := TestManifest(scope)
