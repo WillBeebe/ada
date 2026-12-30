@@ -1,9 +1,16 @@
-// Optional Ada conversation host and voice-only CLI module (AV). Staging runs
-// resolve the unpublished parent module github.com/WillBeebe/ada via a
-// disposable external go.work; final parent require pinning and standalone
-// go.sum verification run in P02 after a clean root ada tag is published.
+// Optional Ada conversation host and voice-only CLI module (AV).
 module github.com/WillBeebe/ada/conversation
 
 go 1.27.0
 
-require github.com/WillBeebe/ada-conversation v0.2.1
+require (
+	github.com/WillBeebe/ada v0.5.0
+	github.com/WillBeebe/ada-conversation v0.2.1
+)
+
+require (
+	github.com/WillBeebe/fari/wire v0.4.0 // indirect
+	github.com/WillBeebe/mater v1.0.2 // indirect
+	github.com/WillBeebe/memoria v0.3.1 // indirect
+	github.com/WillBeebe/memoria/mater v0.4.2 // indirect
+)
